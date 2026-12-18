@@ -121,7 +121,9 @@ def upsert_article(conn: sqlite3.Connection, article: ArticleRecord) -> str:
             content = CASE WHEN excluded.content <> '' THEN excluded.content ELSE articles.content END,
             summary = CASE WHEN excluded.summary <> '' THEN excluded.summary ELSE articles.summary END,
             publish_time = CASE
-                WHEN articles.publish_time = '' AND excluded.publish_time <> ''
+                WHEN excluded.publish_time <> ''
+                 AND (articles.publish_time = ''
+                      OR LENGTH(excluded.publish_time) > LENGTH(articles.publish_time))
                 THEN excluded.publish_time ELSE articles.publish_time END,
             article_url = CASE WHEN excluded.article_url <> '' THEN excluded.article_url ELSE articles.article_url END,
             category = CASE WHEN excluded.category <> '' THEN excluded.category ELSE articles.category END,
