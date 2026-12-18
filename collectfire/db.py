@@ -1,8 +1,8 @@
 """SQLite storage for the collectfire training dataset.
 
 Two tables:
-- ``articles``: one row per distinct public article.
-- ``metrics``: append-only observations. A new capture is a new row; history
+- articles: one row per distinct public article.
+- metrics: append-only observations. A new capture is a new row; history
   is never overwritten. Non-captured metrics store NULL, never 0.
 """
 from __future__ import annotations
@@ -120,6 +120,11 @@ def upsert_article(conn: sqlite3.Connection, article: ArticleRecord) -> str:
         ON CONFLICT(article_id) DO UPDATE SET
             content = CASE WHEN excluded.content <> '' THEN excluded.content ELSE articles.content END,
             summary = CASE WHEN excluded.summary <> '' THEN excluded.summary ELSE articles.summary END,
+            publish_time = CASE
+                WHEN excluded.publish_time <> ''
+                 AND (articles.publish_time = ''
+                      OR LENGTH(excluded.publish_time) > LENGTH(articles.publish_time))
+                THEN excluded.publish_time ELSE articles.publish_time END,
             article_url = CASE WHEN excluded.article_url <> '' THEN excluded.article_url ELSE articles.article_url END,
             category = CASE WHEN excluded.category <> '' THEN excluded.category ELSE articles.category END,
             word_count = CASE WHEN excluded.word_count > 0 THEN excluded.word_count ELSE articles.word_count END,
@@ -247,6 +252,21 @@ def load_article(conn: sqlite3.Connection, article_id: str) -> sqlite3.Row | Non
     return conn.execute("SELECT * FROM articles WHERE article_id = ?", (article_id,)).fetchone()
 
 
+def find_articles_by_account_title(
+    conn: sqlite3.Connection, account: str, title: str
+) -> list[sqlite3.Row]:
+    """Return existing identity matches, preferring records with richer dates."""
+    return conn.execute(
+        """
+        SELECT * FROM articles
+        WHERE account = ? AND title = ?
+        ORDER BY CASE WHEN publish_time <> '' THEN 1 ELSE 0 END DESC,
+                 LENGTH(publish_time) DESC, discovered_at ASC
+        """,
+        (account, title),
+    ).fetchall()
+
+
 def latest_metrics(conn: sqlite3.Connection, article_id: str) -> list[sqlite3.Row]:
     return conn.execute(
         """
@@ -262,7 +282,6 @@ def has_content(conn: sqlite3.Connection, article_id: str, account: str = "", ti
         "SELECT content_status FROM articles WHERE article_id = ?", (article_id,)
     ).fetchone()
     if row is None and account and title:
-        # Publication day may be refined after fetching the article page.
         row = conn.execute(
             "SELECT content_status FROM articles WHERE account = ? AND title = ? ORDER BY publish_time DESC LIMIT 1",
             (account, title),
