@@ -355,7 +355,17 @@ def _scroll_container(window, *, background: bool = True, times: int = 1) -> boo
         handle = _native_hwnd(window)
         if handle:
             wheel_wparam = ((-120 & 0xFFFF) << 16)
-            if all(_post_message(handle, 0x020A, wheel_wparam, 0) for _ in range(count)):
+            try:
+                rect = window.BoundingRectangle
+                x = (int(rect.left) + int(rect.right)) // 2
+                y = (int(rect.top) + int(rect.bottom)) // 2
+                wheel_lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+            except Exception:
+                wheel_lparam = 0
+            if all(
+                _post_message(handle, 0x020A, wheel_wparam, wheel_lparam)
+                for _ in range(count)
+            ):
                 return True
         raise BackgroundActionUnsupported()
 
