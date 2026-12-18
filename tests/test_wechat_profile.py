@@ -467,10 +467,16 @@ class SearchFocusRegressionTests(unittest.TestCase):
 
         self.assertTrue(result)
         self.assertTrue(window.activated)
-        location_point = (location.BoundingRectangle.left + 10, location.BoundingRectangle.top + 15)
+        location_point = (
+            location.BoundingRectangle.left + 10,
+            location.BoundingRectangle.top + 15,
+        )
         self.assertEqual(auto.clicks.count(location_point), 2)
-        self.assertNotIn((collapsed_omnibox.BoundingRectangle.left + 10,
-                          collapsed_omnibox.BoundingRectangle.top + 15), auto.clicks)
+        omnibox_point = (
+            collapsed_omnibox.BoundingRectangle.left + 10,
+            collapsed_omnibox.BoundingRectangle.top + 15,
+        )
+        self.assertNotIn(omnibox_point, auto.clicks)
         self.assertIn((window.BoundingRectangle.left + 50,
                        window.BoundingRectangle.top + 15), auto.clicks)
 
@@ -504,7 +510,9 @@ class SearchFocusRegressionTests(unittest.TestCase):
         window = _FakeControl(name="browser")
         with (
             patch("collectfire.wechat_profile._article_window", return_value=window),
-            patch("collectfire.wechat_profile._search_editor", return_value=None) as search_editor,
+            patch(
+                "collectfire.wechat_profile._search_editor", return_value=None
+            ) as search_editor,
             patch("collectfire.wechat_profile.focus_search", return_value=True),
             patch("collectfire.wechat_profile._require_uia", return_value=auto),
             patch("collectfire.wechat_profile.time.sleep"),
