@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import inspect
 import json
 import sqlite3
 import tempfile
@@ -20,14 +21,19 @@ from collectfire.wechat_profile import (
     _control_matches_account,
     _header_matches_account,
     _save_cards,
+    _scroll_container,
     card_identity,
     collect_account_profile,
+    focus_search,
     is_article_card,
     open_account_profile,
+    open_articles_tab,
     parse_article_card,
     parse_publish_time,
     profile_failure_limit_reached,
+    scroll_profile,
     snapshot_browser_tab_count,
+    submit_account_search,
     snapshot_wechatappex_hwnds,
 )
 
@@ -608,6 +614,21 @@ class ProfileCliOptionTests(unittest.TestCase):
                 args = parser.parse_args(argv)
                 self.assertFalse(args.background)
                 self.assertTrue(args.minimize_on_finish)
+
+    def test_navigation_helpers_default_to_foreground_interaction(self):
+        functions = (
+            _activate_control,
+            _scroll_container,
+            focus_search,
+            submit_account_search,
+            open_account_profile,
+            open_articles_tab,
+            scroll_profile,
+            collect_account_profile,
+        )
+        for function in functions:
+            with self.subTest(function=function.__name__):
+                self.assertFalse(inspect.signature(function).parameters["background"].default)
 
     def test_background_and_no_minimize_are_explicit_opt_ins(self):
         args = self.cli.build_parser().parse_args([
