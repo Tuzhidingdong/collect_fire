@@ -512,6 +512,10 @@ def collect_account_profile(
 
         has_tab = open_articles_tab(hwnd)
         result.ui_variant = dict(result.ui_variant, articles_tab_found=has_tab)
+        if not has_tab:
+            result.status = "failed"
+            result.save_error = "articles_tab_not_found"
+            return result
         result.ui_variant["cards_visible"] = wait_for_cards(hwnd)
 
         seen: dict[str, dict] = {}
