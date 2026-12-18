@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import random
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -21,6 +23,7 @@ from collectfire.discovery import (  # noqa: E402
     discover_album,
     discover_search,
 )
+from collectfire.models import normalize_account_name  # noqa: E402
 from collectfire.pipeline import (  # noqa: E402
     ingest_rows,
     load_accounts_meta,
@@ -32,10 +35,12 @@ from collectfire.quality import (  # noqa: E402
     group_split,
     stratified_sample,
 )
-from collectfire.uia import enumerate_weixin_windows, read_snapshot  # noqa: E402
+from collectfire.uia import enumerate_weixin_windows, read_snapshot, verify_window  # noqa: E402
 from collectfire.wechat_profile import collect_account_profile  # noqa: E402
 
 DEFAULT_DB = REPO_ROOT / "data/collectfire.sqlite3"
+PROFILE_BATCH_STATE = REPO_ROOT / "data/profile_batch_state.json"
+MAX_CONSECUTIVE_PROFILE_FAILURES = 3
 
 
 def _read_rows(path: Path) -> list[dict]:
@@ -118,7 +123,153 @@ def cmd_profile_collect(args: argparse.Namespace) -> int:
     for card in result.cards:
         views = card["readings"]["views"]
         print(f"  {card['title'][:70]} | views={views.value} ({views.availability.value})")
-    return 0 if result.cards and not result.save_error else 2
+    return 0 if result.status == "completed" and not result.save_error else 2
+
+
+def _load_whitelisted_accounts(path: Path) -> list[str]:
+    accounts = []
+    seen = set()
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            account = (row.get("account") or "").strip()
+            key = normalize_account_name(account)
+            if account and key and key not in seen:
+                accounts.append(account)
+                seen.add(key)
+    return accounts
+
+
+def _load_profile_batch_state() -> dict:
+    if not PROFILE_BATCH_STATE.exists():
+        return {"version": 1, "accounts": {}}
+    data = json.loads(PROFILE_BATCH_STATE.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
+        raise ValueError("invalid profile batch state file")
+    return data
+
+
+def _write_profile_batch_state(state: dict) -> None:
+    PROFILE_BATCH_STATE.parent.mkdir(parents=True, exist_ok=True)
+    temporary = PROFILE_BATCH_STATE.with_suffix(PROFILE_BATCH_STATE.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(state, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    temporary.replace(PROFILE_BATCH_STATE)
+
+
+def _profile_browser_hwnd() -> int:
+    """Select exactly one embedded article-browser window; never use Weixin.exe."""
+    candidates = [
+        row for row in enumerate_weixin_windows()
+        if (row.get("process") or "").casefold() == "wechatappex.exe"
+        and int(row.get("hwnd") or 0) > 0
+    ]
+    if len(candidates) != 1:
+        raise RuntimeError(
+            "expected exactly one WeChatAppEx article-browser window; "
+            f"found {len(candidates)} (main Weixin windows are not eligible)"
+        )
+    hwnd = int(candidates[0]["hwnd"])
+    identity = verify_window(hwnd)
+    if identity.get("process", "").casefold() != "wechatappex.exe":
+        raise RuntimeError("selected HWND is not WeChatAppEx; refusing profile collection")
+    return hwnd
+
+
+def cmd_profile_batch(args: argparse.Namespace) -> int:
+    try:
+        accounts = _load_whitelisted_accounts(args.accounts)
+        if not accounts:
+            raise ValueError(f"no accounts found in whitelist: {args.accounts}")
+        if args.limit is not None:
+            if args.limit < 1:
+                raise ValueError("--limit must be >= 1")
+            accounts = accounts[:args.limit]
+        if args.max_scrolls < 1:
+            raise ValueError("--max-scrolls must be >= 1")
+        if args.delay is not None and args.delay < 0:
+            raise ValueError("--delay must be >= 0")
+        state = _load_profile_batch_state()
+        hwnd = _profile_browser_hwnd()
+    except Exception as exc:
+        _print({"status": "failed", "error": f"{type(exc).__name__}: {exc}"})
+        return 2
+
+    state_accounts = state.setdefault("accounts", {})
+    completed_keys = {
+        normalize_account_name(name)
+        for name, item in state_accounts.items()
+        if isinstance(item, dict) and item.get("status") == "completed"
+    }
+    results = []
+    skipped = []
+    consecutive_failures = 0
+    stopped_reason = ""
+
+    for index, account in enumerate(accounts):
+        account_key = normalize_account_name(account)
+        if args.resume and account_key in completed_keys:
+            skipped.append(account)
+            continue
+
+        result = collect_account_profile(
+            hwnd,
+            account,
+            db_path=DEFAULT_DB,
+            max_scrolls=args.max_scrolls,
+        )
+        summary = result.as_dict()
+        results.append(summary)
+        state_accounts[account] = {
+            "status": result.status,
+            "cards": len(result.cards),
+            "with_views": summary["with_views"],
+            "save_error": result.save_error,
+            "finished_at": result.finished_at,
+        }
+        try:
+            _write_profile_batch_state(state)
+        except Exception as exc:
+            _print({
+                "status": "failed",
+                "error": f"cannot write local resume state: {type(exc).__name__}: {exc}",
+                "results": results,
+            })
+            return 2
+
+        if result.status == "blocked":
+            stopped_reason = result.save_error or "safety_prompt"
+            break
+        if result.status == "completed" and not result.save_error:
+            consecutive_failures = 0
+            completed_keys.add(account_key)
+        else:
+            consecutive_failures += 1
+            if consecutive_failures >= MAX_CONSECUTIVE_PROFILE_FAILURES:
+                stopped_reason = (
+                    f"{MAX_CONSECUTIVE_PROFILE_FAILURES} consecutive account failures"
+                )
+                break
+
+        if index < len(accounts) - 1:
+            delay = args.delay if args.delay is not None else random.uniform(5.0, 8.0)
+            time.sleep(delay)
+
+    _print({
+        "status": "stopped" if stopped_reason else "completed",
+        "accounts_requested": len(accounts),
+        "accounts_completed": sum(1 for item in results if item["status"] == "completed"),
+        "accounts_failed": sum(1 for item in results if item["status"] not in ("completed",)),
+        "accounts_skipped": skipped,
+        "stopped_reason": stopped_reason,
+        "state_file": str(PROFILE_BATCH_STATE),
+        "database": str(DEFAULT_DB),
+        "results": results,
+    })
+    return 2 if stopped_reason or any(
+        item["status"] != "completed" for item in results
+    ) else 0
 
 
 def cmd_benchmark(args: argparse.Namespace) -> int:
@@ -217,6 +368,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-scrolls", type=int, default=8)
     p.add_argument("--no-save", action="store_true")
     p.set_defaults(func=cmd_profile_collect)
+
+    p = sub.add_parser("profile-batch")
+    p.add_argument("--accounts", type=Path, default=REPO_ROOT / "data/accounts.csv")
+    p.add_argument("--limit", type=int)
+    p.add_argument("--max-scrolls", type=int, default=8)
+    p.add_argument(
+        "--delay", type=float, default=None,
+        help="seconds between accounts; default is randomized between 5 and 8 seconds",
+    )
+    p.add_argument("--resume", action="store_true")
+    p.set_defaults(func=cmd_profile_batch)
 
     p = sub.add_parser("benchmark")
     p.add_argument("--csv", type=Path, required=True)
