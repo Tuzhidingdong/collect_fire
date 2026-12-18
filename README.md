@@ -52,6 +52,10 @@ py .agents/skills/collect-fire/scripts/collectfire_cli.py ingest --csv data/disc
 py .agents/skills/collect-fire/scripts/collectfire_cli.py uia-windows
 py .agents/skills/collect-fire/scripts/collectfire_cli.py uia-read --hwnd <HWND> --title "<exact title>"
 
+# Automated profile collection: magnifier -> account search -> 公众号 profile -> 文章 tab
+py .agents/skills/collect-fire/scripts/collectfire_cli.py profile-collect `
+  --hwnd <HWND> --account "成核生长" --max-scrolls 6
+
 # real benchmark (per-article timings, percentiles, 100/500 projections)
 py .agents/skills/collect-fire/scripts/collectfire_cli.py benchmark `
   --csv data/discovery.csv --limit 20 --discovery-per-article 5.1

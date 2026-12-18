@@ -33,6 +33,7 @@ from collectfire.quality import (  # noqa: E402
     stratified_sample,
 )
 from collectfire.uia import enumerate_weixin_windows, read_snapshot  # noqa: E402
+from collectfire.wechat_profile import collect_account_profile  # noqa: E402
 
 DEFAULT_DB = REPO_ROOT / "data/collectfire.sqlite3"
 
@@ -105,6 +106,19 @@ def cmd_uia_targets(args: argparse.Namespace) -> int:
     count = write_uia_targets(conn, args.out, limit=args.limit)
     _print({"targets": count, "out": str(args.out)})
     return 0
+
+
+def cmd_profile_collect(args: argparse.Namespace) -> int:
+    result = collect_account_profile(
+        args.hwnd, args.account,
+        db_path=None if args.no_save else args.db,
+        max_scrolls=args.max_scrolls,
+    )
+    _print(result.as_dict())
+    for card in result.cards:
+        views = card["readings"]["views"]
+        print(f"  {card['title'][:70]} | views={views.value} ({views.availability.value})")
+    return 0 if result.cards and not result.save_error else 2
 
 
 def cmd_benchmark(args: argparse.Namespace) -> int:
@@ -195,6 +209,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", type=Path, default=Path("data/uia_targets.csv"))
     p.add_argument("--limit", type=int, default=20)
     p.set_defaults(func=cmd_uia_targets)
+
+    p = sub.add_parser("profile-collect")
+    p.add_argument("--hwnd", type=int, required=True)
+    p.add_argument("--account", required=True, help="Official Account display name, e.g. 成核生长")
+    p.add_argument("--db", type=Path, default=DEFAULT_DB)
+    p.add_argument("--max-scrolls", type=int, default=8)
+    p.add_argument("--no-save", action="store_true")
+    p.set_defaults(func=cmd_profile_collect)
 
     p = sub.add_parser("benchmark")
     p.add_argument("--csv", type=Path, required=True)
