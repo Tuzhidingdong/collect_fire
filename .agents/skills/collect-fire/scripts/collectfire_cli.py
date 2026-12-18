@@ -122,8 +122,8 @@ def cmd_profile_collect(args: argparse.Namespace) -> int:
         args.hwnd, args.account,
         db_path=None if args.no_save else args.db,
         max_scrolls=args.max_scrolls,
-        background=getattr(args, "background", True),
-        minimize_on_finish=getattr(args, "minimize_on_finish", False),
+        background=getattr(args, "background", False),
+        minimize_on_finish=getattr(args, "minimize_on_finish", True),
     )
     _print(result.as_dict())
     for card in result.cards:
@@ -227,7 +227,7 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
             db_path=DEFAULT_DB,
             max_scrolls=args.max_scrolls,
             state_path=REPO_ROOT / "data/wechat_profile_seen.json",
-            background=getattr(args, "background", True),
+            background=getattr(args, "background", False),
             initial_hwnds=initial_hwnds,
         )
         summary = result.as_dict()
@@ -340,17 +340,24 @@ def _add_profile_interaction_options(parser: argparse.ArgumentParser) -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--background", dest="background", action="store_true",
-        help="use UIA patterns and posted messages without taking foreground focus (default)",
+        help="use read-only/background UIA interaction; collection defaults to foreground",
     )
     mode.add_argument(
-        "--allow-focus-steal", dest="background", action="store_false",
-        help="allow foreground activation and coordinate input when a pattern is unavailable",
+        "--foreground", "--allow-focus-steal", dest="background", action="store_false",
+        help="use normal foreground interaction (default; --allow-focus-steal is a compatibility alias)",
     )
-    parser.set_defaults(background=True)
-    parser.add_argument(
-        "--minimize-on-finish", action="store_true",
-        help="minimize the original WeChatAppEx article-browser window after collection",
+    parser.set_defaults(background=False)
+
+    minimize = parser.add_mutually_exclusive_group()
+    minimize.add_argument(
+        "--minimize-on-finish", dest="minimize_on_finish", action="store_true",
+        help="minimize the original WeChatAppEx article-browser window after collection (default)",
     )
+    minimize.add_argument(
+        "--no-minimize", dest="minimize_on_finish", action="store_false",
+        help="leave the WeChatAppEx article-browser window in its current state",
+    )
+    parser.set_defaults(minimize_on_finish=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
