@@ -45,6 +45,8 @@ from collectfire.wechat_profile import (  # noqa: E402
 
 DEFAULT_DB = REPO_ROOT / "data/collectfire.sqlite3"
 PROFILE_BATCH_STATE = REPO_ROOT / "data/profile_batch_state.json"
+
+
 def _read_rows(path: Path) -> list[dict]:
     with path.open("r", encoding="utf-8-sig", newline="") as fh:
         return list(csv.DictReader(fh))
