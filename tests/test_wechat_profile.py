@@ -17,6 +17,7 @@ from collectfire.wechat_profile import (
     _control_matches_account,
     _save_cards,
     card_identity,
+    collect_account_profile,
     is_article_card,
     open_account_profile,
     parse_article_card,
@@ -318,6 +319,27 @@ class AccountIdentityAndBackgroundTests(unittest.TestCase):
             self.assertRaises(BackgroundActionUnsupported),
         ):
             _activate_control(control, background=True)
+
+
+    def test_required_foreground_step_returns_background_action_unsupported(self):
+        with (
+            patch("collectfire.wechat_profile.snapshot_wechatappex_hwnds", return_value={100}),
+            patch("collectfire.wechat_profile._article_window", return_value=_FakeControl()),
+            patch("collectfire.wechat_profile.detect_profile_safety_prompt", return_value=""),
+            patch(
+                "collectfire.wechat_profile.submit_account_search",
+                side_effect=BackgroundActionUnsupported(),
+            ),
+            patch(
+                "collectfire.wechat_profile._close_new_wechatappex_windows",
+                return_value={"closed_hwnds": [], "errors": []},
+            ),
+            patch("collectfire.wechat_profile.utc_now_iso", return_value="2026-12-18T12:00:00+00:00"),
+        ):
+            result = collect_account_profile(100, "Example Account", background=True)
+
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(result.save_error, "background_action_unsupported")
 
     def test_profile_batch_circuit_breaker_trips_at_three_failures(self):
         self.assertFalse(profile_failure_limit_reached(0))
