@@ -281,8 +281,8 @@ def _top_level_control(control):
     return current
 
 
-def _activate_control(control, *, background: bool = True) -> bool:
-    """Activate through UIA patterns/messages; foreground input is opt-in only."""
+def _activate_control(control, *, background: bool = False) -> bool:
+    """Activate through UIA patterns/messages; Click fallback uses foreground input."""
     for getter_name, action_names in (
         ("GetInvokePattern", ("Invoke",)),
         ("GetSelectionItemPattern", ("Select", "AddToSelection")),
@@ -333,7 +333,7 @@ def _activate_control(control, *, background: bool = True) -> bool:
         raise RuntimeError(f"foreground_action_failed: {type(exc).__name__}: {exc}") from exc
 
 
-def _scroll_container(window, *, background: bool = True, times: int = 1) -> bool:
+def _scroll_container(window, *, background: bool = False, times: int = 1) -> bool:
     """Scroll by UIA ScrollPattern or posted wheel messages, without cursor movement."""
     count = max(int(times), 0)
     if count == 0:
@@ -531,6 +531,32 @@ def _control_matches_account(control, account: str) -> bool:
     )
 
 
+def _header_matches_account(header, target: str) -> bool:
+    """Match a header by its exact nested account label, with strict legacy fallbacks."""
+    target_key = normalize_account_name(target)
+    if not target_key:
+        return False
+
+    text_controls = [
+        control
+        for control in _walk_controls(header, max_depth=3)
+        if control is not header
+        and _safe_attr(control, "ControlTypeName") == "TextControl"
+    ]
+    if text_controls:
+        return any(
+            normalize_account_name(_safe_attr(control, "Name", "")) == target_key
+            for control in text_controls
+        )
+
+    header_name = str(_safe_attr(header, "Name", "") or "")
+    header_key = normalize_account_name(header_name)
+    return (
+        header_key == target_key
+        or header_key.startswith(f"{target_key}公众号")
+    )
+
+
 def _matching_avatar_ancestors(avatar, window, account: str) -> bool:
     parent = avatar
     for _ in range(6):
@@ -559,6 +585,140 @@ def _is_descendant(control, ancestor) -> bool:
     return False
 
 
+def _visible_browser_tabs(hwnd: int) -> list:
+    """Return visible, non-zero-size Tab panes in left-to-right order."""
+    window = _article_window(hwnd)
+    tabs: list[tuple[float, object]] = []
+    for control in _walk_controls(window, max_depth=18):
+        if (
+            _safe_attr(control, "ControlTypeName") != "PaneControl"
+            or _safe_attr(control, "ClassName") != "Tab"
+            or _is_offscreen(control)
+        ):
+            continue
+        rect = _safe_attr(control, "BoundingRectangle", None)
+        if rect is None:
+            continue
+        try:
+            width = float(rect.width())
+        except Exception:
+            try:
+                width = float(rect.right) - float(rect.left)
+            except Exception:
+                continue
+        try:
+            height = float(rect.height())
+        except Exception:
+            try:
+                height = float(rect.bottom) - float(rect.top)
+            except Exception:
+                continue
+        if width <= 0 or height <= 0:
+            continue
+        try:
+            left = float(rect.left)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        tabs.append((left, control))
+    tabs.sort(key=lambda item: item[0])
+    return [control for _, control in tabs]
+
+
+def snapshot_browser_tab_count(hwnd: int) -> int:
+    """Count visible browser Tab panes, with one as the conservative minimum."""
+    return max(len(_visible_browser_tabs(hwnd)), 1)
+
+
+def _close_extra_browser_tabs(
+    hwnd: int,
+    baseline_tabs: int,
+    *,
+    background: bool = False,
+) -> dict:
+    """Close only tabs to the right of the original baseline; never close the last tab."""
+    baseline = max(int(baseline_tabs), 1)
+    closed = 0
+    errors: list[dict] = []
+    attempts = 0
+    tabs: list = []
+
+    while attempts < 12:
+        try:
+            tabs = _visible_browser_tabs(hwnd)
+        except Exception as exc:
+            errors.append({"error": f"tab_enumeration_failed:{type(exc).__name__}: {exc}"})
+            break
+
+        if len(tabs) <= baseline:
+            break
+
+        tab = tabs[-1]
+        tab_rect = _safe_attr(tab, "BoundingRectangle", None)
+        tab_left = _safe_attr(tab_rect, "left", None)
+        close_buttons = [
+            control
+            for control in _walk_controls(tab, max_depth=2)
+            if control is not tab
+            and _safe_attr(control, "ControlTypeName") == "ButtonControl"
+            and _safe_attr(control, "ClassName") == "ImageButton"
+            and _safe_attr(control, "Name") == "关闭"
+        ]
+        if len(close_buttons) != 1:
+            errors.append({
+                "tab_left": tab_left,
+                "error": "close_button_not_unique",
+                "matches": len(close_buttons),
+            })
+            break
+
+        close_button = close_buttons[0]
+        try:
+            close_button.GetInvokePattern().Invoke()
+        except Exception as invoke_exc:
+            if background:
+                errors.append({
+                    "tab_left": tab_left,
+                    "error": f"invoke_failed_background:{type(invoke_exc).__name__}: {invoke_exc}",
+                })
+                break
+            try:
+                close_button.Click()
+            except Exception as click_exc:
+                errors.append({
+                    "tab_left": tab_left,
+                    "error": (
+                        "close_failed:"
+                        f"{type(invoke_exc).__name__}/{type(click_exc).__name__}: {click_exc}"
+                    ),
+                })
+                break
+
+        closed += 1
+        attempts += 1
+        time.sleep(0.35)
+
+    if attempts >= 12:
+        try:
+            tabs = _visible_browser_tabs(hwnd)
+        except Exception as exc:
+            errors.append({"error": f"tab_recheck_failed:{type(exc).__name__}: {exc}"})
+        if len(tabs) > baseline:
+            errors.append({"error": "tab_cleanup_attempt_limit_reached"})
+
+    try:
+        remaining = snapshot_browser_tab_count(hwnd)
+    except Exception as exc:
+        remaining = max(len(tabs), 1)
+        errors.append({"error": f"remaining_tab_count_failed:{type(exc).__name__}: {exc}"})
+
+    return {
+        "baseline_tabs": baseline,
+        "closed_tabs": closed,
+        "remaining_tabs": remaining,
+        "errors": errors,
+    }
+
+
 def _search_editor(window):
     location = _find(window, lambda c: _safe_attr(c, "ClassName") == "LocationBarView")
     if location is None:
@@ -572,8 +732,8 @@ def _search_editor(window):
     return editor or location
 
 
-def focus_search(hwnd: int, *, background: bool = True) -> bool:
-    """Locate the embedded browser search editor without foreground activation by default."""
+def focus_search(hwnd: int, *, background: bool = False) -> bool:
+    """Locate the embedded browser search editor; foreground interaction is the default."""
     window = _article_window(hwnd)
     editor = _search_editor(window)
     if editor is None:
@@ -607,7 +767,7 @@ def submit_account_search(
     hwnd: int,
     account: str,
     *,
-    background: bool = True,
+    background: bool = False,
 ) -> bool:
     window = _article_window(hwnd)
     editor = _search_editor(window)
@@ -661,7 +821,7 @@ def open_account_profile(
     account: str,
     *,
     timeout_s: float = 15.0,
-    background: bool = True,
+    background: bool = False,
 ) -> str:
     """Open only one uniquely identified exact account entry.
 
@@ -685,50 +845,14 @@ def open_account_profile(
         ]
         exact_headers = [
             control for control in headers
-            if _control_matches_account(control, target)
-        ]
-
-        # Some layouts expose only the avatar. It is clickable only when its own
-        # accessible title or a nearby ancestor title exactly matches the account.
-        avatars = [
-            control for control in controls
-            if _safe_attr(control, "ClassName") == "account-header-icon"
-            and not _is_offscreen(control)
-        ]
-        exact_avatars = [
-            avatar for avatar in avatars
-            if _control_matches_account(avatar, target)
-            or _matching_avatar_ancestors(avatar, window, target)
+            if _header_matches_account(control, target)
         ]
 
         if len(exact_headers) > 1:
             return "account_mismatch"
         if len(exact_headers) == 1:
-            header = exact_headers[0]
-            external_matches = [
-                avatar for avatar in exact_avatars
-                if not _is_descendant(avatar, header)
-            ]
-            if external_matches:
-                return "account_mismatch"
-            header_avatars = [
-                avatar for avatar in exact_avatars
-                if _is_descendant(avatar, header)
-            ]
-            if len(header_avatars) > 1:
-                return "account_mismatch"
-            # Use the validated avatar when present, otherwise the validated header.
-            _activate_control(
-                header_avatars[0] if header_avatars else header,
-                background=background,
-            )
-            time.sleep(3.0)
-            return "opened"
-
-        if len(exact_avatars) > 1:
-            return "account_mismatch"
-        if len(exact_avatars) == 1:
-            _activate_control(exact_avatars[0], background=background)
+            # The header itself is the verified clickable account control.
+            _activate_control(exact_headers[0], background=background)
             time.sleep(3.0)
             return "opened"
 
@@ -741,7 +865,7 @@ def open_articles_tab(
     hwnd: int,
     *,
     timeout_s: float = 10.0,
-    background: bool = True,
+    background: bool = False,
 ) -> bool:
     window = _article_window(hwnd)
     deadline = time.monotonic() + timeout_s
@@ -859,7 +983,7 @@ def scroll_profile(
     hwnd: int,
     times: int = 3,
     *,
-    background: bool = True,
+    background: bool = False,
 ) -> None:
     window = _article_window(hwnd)
     _scroll_container(window, background=background, times=times)
@@ -872,13 +996,29 @@ def collect_account_profile(
     db_path: str | Path | None = None,
     max_scrolls: int = 8,
     state_path: str | Path | None = DEFAULT_STATE,
-    background: bool = True,
+    background: bool = False,
     initial_hwnds: set[int] | list[int] | tuple[int, ...] | None = None,
+    baseline_tabs: int | None = None,
     minimize_on_finish: bool = False,
 ) -> ProfileCollection:
     """Search and collect one public account, failing closed on identity or gates."""
     result = ProfileCollection(account=account, hwnd=int(hwnd))
     result.started_at = utc_now_iso()
+    tab_snapshot_error = ""
+    tab_cleanup_valid = True
+    if baseline_tabs is None:
+        try:
+            baseline_tabs = snapshot_browser_tab_count(hwnd)
+        except Exception as exc:
+            tab_cleanup_valid = False
+            tab_snapshot_error = f"{type(exc).__name__}: {exc}"
+    else:
+        try:
+            baseline_tabs = max(int(baseline_tabs), 1)
+        except (TypeError, ValueError) as exc:
+            tab_cleanup_valid = False
+            tab_snapshot_error = f"{type(exc).__name__}: {exc}"
+            baseline_tabs = None
     snapshot_error = ""
     cleanup_snapshot_valid = initial_hwnds is not None
     if initial_hwnds is not None:
@@ -989,6 +1129,32 @@ def collect_account_profile(
                 "closed_hwnds": [],
                 "errors": [{"error": "initial_window_snapshot_unavailable_cleanup_skipped"}],
             }
+
+        if tab_cleanup_valid and baseline_tabs is not None:
+            try:
+                result.ui_variant["tab_cleanup"] = _close_extra_browser_tabs(
+                    int(hwnd), baseline_tabs, background=background
+                )
+            except Exception as exc:
+                result.ui_variant["tab_cleanup"] = {
+                    "baseline_tabs": baseline_tabs,
+                    "closed_tabs": 0,
+                    "remaining_tabs": None,
+                    "errors": [{"error": f"{type(exc).__name__}: {exc}"}],
+                }
+        else:
+            result.ui_variant["tab_cleanup"] = {
+                "baseline_tabs": None,
+                "closed_tabs": 0,
+                "remaining_tabs": None,
+                "errors": [{
+                    "error": (
+                        "initial_tab_snapshot_unavailable_cleanup_skipped:"
+                        f"{tab_snapshot_error}"
+                    )
+                }],
+            }
+
         if minimize_on_finish:
             try:
                 result.ui_variant["minimized_on_finish"] = minimize_wechatappex_window(
