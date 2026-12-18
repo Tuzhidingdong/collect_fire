@@ -371,6 +371,22 @@ class AccountIdentityAndBackgroundTests(unittest.TestCase):
 
         near_window, near_pattern, near_header = make_window("Example Account研究")
         self.assertFalse(_header_matches_account(near_header, "Example Account"))
+
+        # Legacy layouts without an exact nested TextControl may use the header's
+        # own name, but only when the independent 公众号 label follows the exact name.
+        fallback_exact = _FakeControl(
+            name="Example Account 公众号 简介内容",
+            class_name="header-detail",
+            control_type="ButtonControl",
+        )
+        fallback_partial = _FakeControl(
+            name="Example AccountMirror 公众号 简介内容",
+            class_name="header-detail",
+            control_type="ButtonControl",
+        )
+        self.assertTrue(_header_matches_account(fallback_exact, "Example Account"))
+        self.assertFalse(_header_matches_account(fallback_partial, "Example Account"))
+
         with (
             patch("collectfire.wechat_profile._article_window", return_value=near_window),
             patch("collectfire.wechat_profile.detect_profile_safety_prompt", return_value=""),
