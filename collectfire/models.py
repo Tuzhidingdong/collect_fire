@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -12,21 +13,20 @@ from typing import Mapping
 class Availability(str, Enum):
     """Why a metric has (or has not) a numeric value.
 
-    Only ``CAPTURED`` may carry a numeric value. Everything else must stay
-    NULL so an invisible counter is never confused with a real zero.
+    Only CAPTURED may carry a numeric value. Everything else must stay NULL
+    so an invisible counter is never confused with a real zero.
     """
 
     CAPTURED = "captured"
-    CENSORED = "censored"              # e.g. 阅读 10万+
-    NOT_VISIBLE = "not_visible"        # page rendered but counter absent
-    NOT_SUPPORTED = "not_supported"    # metric not offered on this surface
+    CENSORED = "censored"
+    NOT_VISIBLE = "not_visible"
+    NOT_SUPPORTED = "not_supported"
     COLLECTION_FAILED = "collection_failed"
-    BLOCKED = "blocked"                # CAPTCHA / login gate; never bypassed
+    BLOCKED = "blocked"
 
 
 METRIC_NAMES: tuple[str, ...] = ("views", "likes", "wow", "shares", "favorites")
 
-# Human labels used by the WeChat article page / in-app browser.
 METRIC_LABELS: Mapping[str, tuple[str, ...]] = {
     "views": ("阅读",),
     "likes": ("赞",),
@@ -71,11 +71,7 @@ def elapsed_hours(publish_time: str | None, captured_at: str | None) -> float | 
 
 
 def stable_article_id(account: str, title: str, publish_time: str | None = None) -> str:
-    """Stable, non-reversible identity for an article.
-
-    Uses account + title + publication day (never the URL, which Sogou signs
-    differently on every request). Whitespace is ignored in identity text.
-    """
+    """Stable, non-reversible identity for an article."""
     day = (publish_time or "")[:10]
     identity = lambda v: re.sub(r"\s+", "", normalize_text(v))
     material = f"{identity(account)}|{identity(title)}|{day}"
@@ -84,6 +80,14 @@ def stable_article_id(account: str, title: str, publish_time: str | None = None)
 
 def normalize_text(value: str | None) -> str:
     return re.sub(r"\s+", " ", value or "").strip()
+
+
+def normalize_account_name(value: str | None) -> str:
+    """Normalize visible account labels without accepting partial-name matches."""
+    text = unicodedata.normalize("NFKC", normalize_text(value))
+    text = re.sub(r"^公众号[\s:：|·•\-]*", "", text)
+    text = re.sub(r"[\s:：|·•\-]*公众号$", "", text)
+    return re.sub(r"\s+", "", text).casefold()
 
 
 @dataclass
