@@ -66,6 +66,11 @@ def elapsed_hours(publish_time: str | None, captured_at: str | None) -> float | 
     cap = parse_iso(captured_at)
     if pub is None or cap is None:
         return None
+    # A date-only publication value represents local midnight on that date;
+    # align it to the observation timezone instead of treating it as UTC.
+    raw_publish_time = str(publish_time or "").strip()
+    if len(raw_publish_time) == 10 and cap.tzinfo is not None:
+        pub = pub.replace(tzinfo=cap.tzinfo)
     delta = (cap - pub).total_seconds() / 3600.0
     return round(delta, 3) if delta >= 0 else None
 
