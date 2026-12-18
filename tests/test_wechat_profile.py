@@ -15,8 +15,10 @@ from collectfire.wechat_profile import (
     BackgroundActionUnsupported,
     _activate_control,
     _article_cards,
+    _close_extra_browser_tabs,
     _close_new_wechatappex_windows,
     _control_matches_account,
+    _header_matches_account,
     _save_cards,
     card_identity,
     collect_account_profile,
@@ -25,6 +27,7 @@ from collectfire.wechat_profile import (
     parse_article_card,
     parse_publish_time,
     profile_failure_limit_reached,
+    snapshot_browser_tab_count,
     snapshot_wechatappex_hwnds,
 )
 
@@ -161,12 +164,29 @@ class ProfileObservationPersistenceTests(unittest.TestCase):
             )
 
 
+class _FakeRect:
+    def __init__(self, left=0, top=0, right=100, bottom=40):
+        self.left = left
+        self.top = top
+        self.right = right
+        self.bottom = bottom
+
+    def width(self):
+        return self.right - self.left
+
+    def height(self):
+        return self.bottom - self.top
+
+
 class _FakeInvokePattern:
-    def __init__(self):
+    def __init__(self, callback=None):
         self.invoked = False
+        self.callback = callback
 
     def Invoke(self):
         self.invoked = True
+        if self.callback is not None:
+            self.callback()
 
 
 class _FakeControl:
@@ -179,6 +199,7 @@ class _FakeControl:
         *,
         invoke_pattern=None,
         hwnd=0,
+        rect=None,
     ):
         self.Name = name
         self.ClassName = class_name
@@ -188,6 +209,8 @@ class _FakeControl:
         self.Title = ""
         self.IsOffscreen = False
         self.NativeWindowHandle = hwnd
+        self.BoundingRectangle = rect or _FakeRect()
+        self.clicked = False
         self._children = list(children or [])
         self._parent = None
         self._invoke_pattern = invoke_pattern
@@ -207,6 +230,9 @@ class _FakeControl:
 
     def GetSelectionItemPattern(self):
         raise RuntimeError("SelectionItemPattern unavailable")
+
+    def Click(self):
+        self.clicked = True
 
 
 class PublishDateAssociationTests(unittest.TestCase):
@@ -307,6 +333,55 @@ class AccountIdentityAndBackgroundTests(unittest.TestCase):
         self.assertTrue(_control_matches_account(exact, "Example Account"))
         self.assertFalse(_control_matches_account(partial, "Example Account"))
 
+    def test_header_detail_matches_exact_nested_text_control_only(self):
+        def make_window(display_name):
+            pattern = _FakeInvokePattern()
+            account_text = _FakeControl(
+                name=display_name,
+                class_name="",
+                control_type="TextControl",
+            )
+            highlight = _FakeControl(
+                name="",
+                class_name="highlight",
+                control_type="TextControl",
+                children=[account_text],
+            )
+            header = _FakeControl(
+                name=f"{display_name} 公众号 账号简介与其他描述",
+                class_name="header-detail",
+                control_type="ButtonControl",
+                children=[highlight],
+                invoke_pattern=pattern,
+            )
+            return _FakeControl(children=[header]), pattern, header
+
+        exact_window, exact_pattern, exact_header = make_window("Example Account")
+        self.assertTrue(_header_matches_account(exact_header, "Example Account"))
+        with (
+            patch("collectfire.wechat_profile._article_window", return_value=exact_window),
+            patch("collectfire.wechat_profile.detect_profile_safety_prompt", return_value=""),
+            patch("collectfire.wechat_profile.time.sleep"),
+        ):
+            exact_status = open_account_profile(
+                100, "Example Account", timeout_s=0.1, background=True
+            )
+        self.assertEqual(exact_status, "opened")
+        self.assertTrue(exact_pattern.invoked)
+
+        near_window, near_pattern, near_header = make_window("Example Account研究")
+        self.assertFalse(_header_matches_account(near_header, "Example Account"))
+        with (
+            patch("collectfire.wechat_profile._article_window", return_value=near_window),
+            patch("collectfire.wechat_profile.detect_profile_safety_prompt", return_value=""),
+            patch("collectfire.wechat_profile.time.sleep"),
+        ):
+            near_status = open_account_profile(
+                100, "Example Account", timeout_s=0.1, background=True
+            )
+        self.assertEqual(near_status, "account_mismatch")
+        self.assertFalse(near_pattern.invoked)
+
     def test_duplicate_exact_account_headers_fail_closed(self):
         first_pattern = _FakeInvokePattern()
         second_pattern = _FakeInvokePattern()
@@ -394,6 +469,103 @@ class AccountIdentityAndBackgroundTests(unittest.TestCase):
         self.assertFalse(profile_failure_limit_reached(2))
         self.assertTrue(profile_failure_limit_reached(3))
         self.assertTrue(profile_failure_limit_reached(4))
+
+
+class BrowserTabCleanupTests(unittest.TestCase):
+    def test_snapshot_ignores_dropdown_artifacts_and_closes_new_tabs_right_to_left(self):
+        root = _FakeControl()
+        closed_order = []
+        tabs = {}
+
+        def make_tab(number, left):
+            def remove_tab():
+                closed_order.append(number)
+                root._children.remove(tabs[number])
+
+            close_pattern = _FakeInvokePattern(remove_tab)
+            close_button = _FakeControl(
+                name="关闭",
+                class_name="ImageButton",
+                control_type="ButtonControl",
+                invoke_pattern=close_pattern,
+            )
+            tab = _FakeControl(
+                name=f"Tab {number}",
+                class_name="Tab",
+                control_type="PaneControl",
+                children=[close_button],
+                rect=_FakeRect(left, 0, left + 140, 36),
+            )
+            tabs[number] = tab
+            return tab
+
+        baseline_one = make_tab(1, 10)
+        baseline_two = make_tab(2, 160)
+        dropdown_zero_tab = _FakeControl(
+            name="hidden dropdown tab",
+            class_name="Tab",
+            control_type="PaneControl",
+            rect=_FakeRect(0, 0, 0, 0),
+        )
+        dropdown = _FakeControl(
+            name="",
+            class_name="DropDownTabRowView",
+            control_type="PaneControl",
+            children=[dropdown_zero_tab],
+            rect=_FakeRect(0, 0, 0, 0),
+        )
+        root._children = [baseline_one, baseline_two, dropdown]
+        for child in root._children:
+            child._parent = root
+
+        with patch("collectfire.wechat_profile._article_window", return_value=root):
+            baseline = snapshot_browser_tab_count(100)
+            self.assertEqual(baseline, 2)
+
+            extra_three = make_tab(3, 310)
+            extra_four = make_tab(4, 460)
+            root._children[-1:-1] = [extra_three, extra_four]
+            extra_three._parent = root
+            extra_four._parent = root
+
+            cleanup = _close_extra_browser_tabs(100, baseline, background=True)
+            self.assertEqual(snapshot_browser_tab_count(100), 2)
+
+        self.assertEqual(closed_order, [4, 3])
+        self.assertEqual(cleanup["baseline_tabs"], 2)
+        self.assertEqual(cleanup["closed_tabs"], 2)
+        self.assertEqual(cleanup["remaining_tabs"], 2)
+        self.assertEqual(cleanup["errors"], [])
+        self.assertIn(baseline_one, root._children)
+        self.assertIn(baseline_two, root._children)
+        self.assertIn(dropdown, root._children)
+
+    def test_cleanup_never_closes_the_last_tab(self):
+        root = _FakeControl()
+        zero_tab = _FakeControl(
+            name="hidden",
+            class_name="Tab",
+            control_type="PaneControl",
+            rect=_FakeRect(0, 0, 0, 0),
+        )
+        dropdown = _FakeControl(
+            class_name="DropDownTabRowView",
+            control_type="PaneControl",
+            children=[zero_tab],
+            rect=_FakeRect(0, 0, 0, 0),
+        )
+        root._children = [dropdown]
+        dropdown._parent = root
+        zero_tab._parent = dropdown
+
+        with patch("collectfire.wechat_profile._article_window", return_value=root):
+            self.assertEqual(snapshot_browser_tab_count(100), 1)
+            cleanup = _close_extra_browser_tabs(100, 0, background=True)
+
+        self.assertEqual(cleanup["baseline_tabs"], 1)
+        self.assertEqual(cleanup["closed_tabs"], 0)
+        self.assertEqual(cleanup["remaining_tabs"], 1)
+        self.assertEqual(cleanup["errors"], [])
 
 
 class ProfileCliOptionTests(unittest.TestCase):
