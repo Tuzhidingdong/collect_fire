@@ -827,12 +827,11 @@ def _card_publish_time_hint(card) -> str:
         index for index in candidate_indices
         if _safe_attr(siblings[index], "ControlTypeName") in {"GroupControl", "TextControl"}
     ]
-    candidate_indices.sort(
-        key=lambda index: (
-            0 if "publish_time" in str(_safe_attr(siblings[index], "ClassName", "")).casefold() else 1,
-            abs(index - card_index),
-        )
-    )
+    def sibling_priority(index: int) -> tuple[int, int]:
+        class_name = str(_safe_attr(siblings[index], "ClassName", "")).casefold()
+        return (0 if "publish_time" in class_name else 1, abs(index - card_index))
+
+    candidate_indices.sort(key=sibling_priority)
 
     for index in candidate_indices:
         label = _publish_time_label(siblings[index], max_depth=2)
