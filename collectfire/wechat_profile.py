@@ -693,9 +693,22 @@ def _close_extra_browser_tabs(
                 })
                 break
 
-        closed += 1
         attempts += 1
         time.sleep(0.35)
+        try:
+            updated_tabs = _visible_browser_tabs(hwnd)
+        except Exception as exc:
+            errors.append({"error": f"tab_recheck_failed:{type(exc).__name__}: {exc}"})
+            break
+        if len(updated_tabs) >= len(tabs):
+            errors.append({
+                "tab_left": tab_left,
+                "error": "close_action_did_not_reduce_tab_count",
+            })
+            tabs = updated_tabs
+            break
+        closed += 1
+        tabs = updated_tabs
 
     if attempts >= 12:
         try:
