@@ -43,6 +43,7 @@ _PUBLISH_TIME_RE = re.compile(
     r"(?P<iso>(?<!\d)\d{4}-\d{1,2}-\d{1,2}(?!\d))"
     r"|(?P<full_cn>(?<!\d)\d{4}年\d{1,2}月\d{1,2}日?)"
     r"|(?P<month_day>(?<!\d)\d{1,2}月\d{1,2}日)"
+    r"|(?P<today>今天)"
     r"|(?P<yesterday>昨天)"
     r"|(?P<days>\d+天前)"
     r"|(?P<hours>\d+小时前)"
@@ -110,6 +111,8 @@ def parse_publish_time(text: str, *, now: datetime | None = None) -> str:
             if candidate > today:
                 candidate = date(year - 1, month, day)
             return candidate.isoformat()
+        if match.group("today"):
+            return today.isoformat()
         if match.group("yesterday"):
             return (today - timedelta(days=1)).isoformat()
         if match.group("days"):
@@ -123,11 +126,18 @@ def parse_publish_time(text: str, *, now: datetime | None = None) -> str:
     return ""
 
 
-def parse_article_card(name: str, *, now: datetime | None = None) -> dict:
+def parse_article_card(
+    name: str,
+    *,
+    publish_time_hint: str = "",
+    now: datetime | None = None,
+) -> dict:
     """Parse one card's title, publication day, and visible metric readings."""
     text = (name or "").strip()
     publish_match = _PUBLISH_TIME_RE.search(text)
-    publish_time = parse_publish_time(text, now=now)
+    publish_time = parse_publish_time(text, now=now) or parse_publish_time(
+        publish_time_hint, now=now
+    )
 
     title_source = text
     if publish_match:
@@ -218,6 +228,226 @@ def _article_window(hwnd: int):
             f"got {identity.get('process')!r}"
         )
     return _require_uia().ControlFromHandle(int(hwnd))
+
+
+
+
+class BackgroundActionUnsupported(RuntimeError):
+    """Raised when an action cannot be completed without taking foreground focus."""
+
+    def __init__(self) -> None:
+        super().__init__("background_action_unsupported")
+
+
+def _native_hwnd(control) -> int:
+    value = _safe_attr(control, "NativeWindowHandle", 0)
+    try:
+        handle = int(value or 0)
+    except (TypeError, ValueError):
+        handle = 0
+    if not handle:
+        try:
+            handle = int(control.GetNativeWindowHandle() or 0)
+        except Exception:
+            handle = 0
+    return handle
+
+
+def _post_message(hwnd: int, message: int, wparam: int = 0, lparam: int = 0) -> bool:
+    """Post a Win32 message without activating or moving the target window."""
+    if not hwnd:
+        return False
+    try:
+        import ctypes
+
+        return bool(
+            ctypes.windll.user32.PostMessageW(
+                int(hwnd), int(message), ctypes.c_size_t(wparam),
+                ctypes.c_ssize_t(lparam),
+            )
+        )
+    except Exception:
+        return False
+
+
+def _top_level_control(control):
+    current = control
+    for _ in range(32):
+        try:
+            parent = current.GetParentControl()
+        except Exception:
+            break
+        if parent is None or parent is current:
+            break
+        current = parent
+    return current
+
+
+def _activate_control(control, *, background: bool = True) -> bool:
+    """Activate through UIA patterns/messages; foreground input is opt-in only."""
+    for getter_name, action_names in (
+        ("GetInvokePattern", ("Invoke",)),
+        ("GetSelectionItemPattern", ("Select", "AddToSelection")),
+    ):
+        try:
+            pattern = getattr(control, getter_name)()
+        except Exception:
+            continue
+        for action_name in action_names:
+            try:
+                getattr(pattern, action_name)()
+                return True
+            except Exception:
+                continue
+
+    handle = _native_hwnd(control)
+    if handle:
+        try:
+            rect = control.BoundingRectangle
+            width = max(1, int(rect.right - rect.left))
+            height = max(1, int(rect.bottom - rect.top))
+            lparam = (((height // 2) & 0xFFFF) << 16) | ((width // 2) & 0xFFFF)
+            if (
+                _post_message(handle, 0x0201, 0x0001, lparam)
+                and _post_message(handle, 0x0202, 0, lparam)
+            ):
+                return True
+        except Exception:
+            pass
+
+    if background:
+        raise BackgroundActionUnsupported()
+
+    root = _top_level_control(control)
+    try:
+        root.SetActive()
+        control.Click()
+        return True
+    except Exception as exc:
+        raise RuntimeError(f"foreground_action_failed: {type(exc).__name__}: {exc}") from exc
+
+
+def _scroll_container(window, *, background: bool = True, times: int = 1) -> bool:
+    """Scroll by UIA ScrollPattern or posted wheel messages, without cursor movement."""
+    count = max(int(times), 0)
+    if count == 0:
+        return True
+
+    if background:
+        try:
+            pattern = window.GetScrollPattern()
+            auto = _require_uia()
+            amounts = getattr(auto, "ScrollAmount", None)
+            vertical = getattr(amounts, "SmallIncrement", 1)
+            horizontal = getattr(amounts, "NoAmount", 0)
+            for _ in range(count):
+                pattern.Scroll(vertical, horizontal)
+            return True
+        except Exception:
+            pass
+
+        handle = _native_hwnd(window)
+        if handle:
+            wheel_wparam = ((-120 & 0xFFFF) << 16)
+            if all(_post_message(handle, 0x020A, wheel_wparam, 0) for _ in range(count)):
+                return True
+        raise BackgroundActionUnsupported()
+
+    root = _top_level_control(window)
+    root.SetActive()
+    auto = _require_uia()
+    rect = window.BoundingRectangle
+    auto.SetCursorPos((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+    for _ in range(count):
+        auto.WheelDown(3, waitTime=0.8)
+    return True
+
+
+def snapshot_wechatappex_hwnds() -> set[int]:
+    """Snapshot only WeChatAppEx HWNDs; the Weixin.exe main process is excluded."""
+    from .uia import enumerate_weixin_windows
+
+    result: set[int] = set()
+    for row in enumerate_weixin_windows():
+        if (row.get("process") or "").casefold() != "wechatappex.exe":
+            continue
+        try:
+            hwnd = int(row.get("hwnd") or 0)
+        except (TypeError, ValueError):
+            continue
+        if hwnd > 0:
+            result.add(hwnd)
+    return result
+
+
+def _close_new_wechatappex_windows(
+    initial_hwnds: set[int] | list[int] | tuple[int, ...],
+    *,
+    keep_hwnd: int | None = None,
+) -> dict:
+    """Close only WeChatAppEx windows created after the initial snapshot."""
+    from .uia import enumerate_weixin_windows, verify_window
+
+    protected = {int(hwnd) for hwnd in initial_hwnds}
+    if keep_hwnd:
+        protected.add(int(keep_hwnd))
+    closed: list[int] = []
+    errors: list[dict] = []
+
+    for row in enumerate_weixin_windows():
+        if (row.get("process") or "").casefold() != "wechatappex.exe":
+            continue
+        try:
+            hwnd = int(row.get("hwnd") or 0)
+        except (TypeError, ValueError):
+            continue
+        if hwnd <= 0 or hwnd in protected:
+            continue
+
+        try:
+            identity = verify_window(hwnd)
+        except Exception as exc:
+            errors.append({"hwnd": hwnd, "error": f"verify_failed:{type(exc).__name__}"})
+            continue
+        if (identity.get("process") or "").casefold() != "wechatappex.exe":
+            continue
+
+        closed_by_pattern = False
+        try:
+            window = _require_uia().ControlFromHandle(hwnd)
+            window.GetWindowPattern().Close()
+            closed_by_pattern = True
+        except Exception:
+            pass
+
+        if closed_by_pattern or _post_message(hwnd, 0x0010, 0, 0):
+            closed.append(hwnd)
+        else:
+            errors.append({"hwnd": hwnd, "error": "close_failed"})
+    return {"closed_hwnds": closed, "errors": errors}
+
+
+def minimize_wechatappex_window(hwnd: int) -> bool:
+    """Minimize one verified WeChatAppEx window without touching Weixin.exe."""
+    from .uia import verify_window
+
+    identity = verify_window(int(hwnd))
+    if (identity.get("process") or "").casefold() != "wechatappex.exe":
+        raise RuntimeError("refusing to minimize a non-WeChatAppEx window")
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.user32.ShowWindow(int(hwnd), 6))
+    except Exception:
+        return False
+
+
+def profile_failure_limit_reached(
+    consecutive_failures: int,
+    limit: int = 3,
+) -> bool:
+    """Return whether the profile batch circuit breaker must stop the batch."""
+    return int(consecutive_failures) >= max(int(limit), 1)
 
 
 def _walk_controls(control, *, max_depth: int = 22):
@@ -312,37 +542,84 @@ def _is_descendant(control, ancestor) -> bool:
     return False
 
 
-def focus_search(hwnd: int) -> bool:
-    """Focus the in-app browser's search control, never another WeChat window."""
-    auto = _require_uia()
+def _search_editor(window):
+    location = _find(window, lambda c: _safe_attr(c, "ClassName") == "LocationBarView")
+    if location is None:
+        return None
+    editor = _find(
+        location,
+        lambda c: _safe_attr(c, "ClassName") == "OmniboxViewViews"
+        or _safe_attr(c, "ControlTypeName") == "EditControl",
+        max_depth=8,
+    )
+    return editor or location
+
+
+def focus_search(hwnd: int, *, background: bool = True) -> bool:
+    """Locate the embedded browser search editor without foreground activation by default."""
     window = _article_window(hwnd)
+    editor = _search_editor(window)
+    if editor is None:
+        return False
+    if background:
+        try:
+            editor.GetValuePattern()
+            return True
+        except Exception:
+            return _activate_control(editor, background=True)
+
+    auto = _require_uia()
     window.SetActive()
     time.sleep(0.4)
-    location = _find(window, lambda c: c.ClassName == "LocationBarView")
-    if location is None:
+    rect = _safe_attr(editor, "BoundingRectangle", None)
+    if rect is None:
         return False
-    rect = location.BoundingRectangle
     auto.Click(rect.left + 10, rect.top + 15)
     time.sleep(0.8)
     focused = auto.GetFocusedControl()
+    return bool(
+        focused is not None
+        and (
+            _safe_attr(focused, "ClassName") == "OmniboxViewViews"
+            or _safe_attr(focused, "ControlTypeName") == "EditControl"
+        )
+    )
+
+
+def submit_account_search(
+    hwnd: int,
+    account: str,
+    *,
+    background: bool = True,
+) -> bool:
+    window = _article_window(hwnd)
+    editor = _search_editor(window)
+    if editor is None:
+        return False
+
+    if background:
+        try:
+            editor.GetValuePattern().SetValue(account)
+        except Exception as exc:
+            raise BackgroundActionUnsupported() from exc
+
+        target_hwnd = _native_hwnd(editor) or int(hwnd)
+        key_down = _post_message(target_hwnd, 0x0100, 0x0D, 0)
+        key_up = _post_message(target_hwnd, 0x0101, 0x0D, 0)
+        if not (key_down and key_up) and target_hwnd != int(hwnd):
+            key_down = _post_message(int(hwnd), 0x0100, 0x0D, 0)
+            key_up = _post_message(int(hwnd), 0x0101, 0x0D, 0)
+        if not (key_down and key_up):
+            raise BackgroundActionUnsupported()
+        time.sleep(3.5)
+        return True
+
+    if not focus_search(hwnd, background=False):
+        return False
+    auto = _require_uia()
+    focused = auto.GetFocusedControl()
     if focused is None:
         return False
-    if focused.ClassName == "OmniboxViewViews":
-        return True
-    if focused.ControlTypeName == "EditControl":
-        frect = focused.BoundingRectangle
-        return bool(
-            frect.right > rect.left and frect.left < rect.right
-            and frect.bottom > rect.top and frect.top < rect.bottom
-        )
-    return False
-
-
-def submit_account_search(hwnd: int, account: str) -> bool:
-    auto = _require_uia()
-    if not focus_search(hwnd):
-        return False
-    focused = auto.GetFocusedControl()
     focused.GetValuePattern().SetValue(account)
     time.sleep(0.3)
     auto.SendKeys("{Enter}")
@@ -362,7 +639,13 @@ def detect_profile_safety_prompt(hwnd: int) -> str:
     return ""
 
 
-def open_account_profile(hwnd: int, account: str, *, timeout_s: float = 15.0) -> str:
+def open_account_profile(
+    hwnd: int,
+    account: str,
+    *,
+    timeout_s: float = 15.0,
+    background: bool = True,
+) -> str:
     """Open only one uniquely identified exact account entry.
 
     Returns opened or account_mismatch. A missing or ambiguous exact match is
@@ -418,14 +701,17 @@ def open_account_profile(hwnd: int, account: str, *, timeout_s: float = 15.0) ->
             if len(header_avatars) > 1:
                 return "account_mismatch"
             # Use the validated avatar when present, otherwise the validated header.
-            (header_avatars[0] if header_avatars else header).Click()
+            _activate_control(
+                header_avatars[0] if header_avatars else header,
+                background=background,
+            )
             time.sleep(3.0)
             return "opened"
 
         if len(exact_avatars) > 1:
             return "account_mismatch"
         if len(exact_avatars) == 1:
-            exact_avatars[0].Click()
+            _activate_control(exact_avatars[0], background=background)
             time.sleep(3.0)
             return "opened"
 
@@ -434,7 +720,12 @@ def open_account_profile(hwnd: int, account: str, *, timeout_s: float = 15.0) ->
     return "account_mismatch"
 
 
-def open_articles_tab(hwnd: int, *, timeout_s: float = 10.0) -> bool:
+def open_articles_tab(
+    hwnd: int,
+    *,
+    timeout_s: float = 10.0,
+    background: bool = True,
+) -> bool:
     window = _article_window(hwnd)
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -446,7 +737,7 @@ def open_articles_tab(hwnd: int, *, timeout_s: float = 10.0) -> bool:
             and c.BoundingRectangle.width() > 0,
         )
         if tab is not None:
-            tab.Click()
+            _activate_control(tab, background=background)
             time.sleep(2.0)
             return True
         time.sleep(0.5)
@@ -462,27 +753,72 @@ def wait_for_cards(hwnd: int, *, timeout_s: float = 15.0) -> bool:
     return False
 
 
-def _article_cards(hwnd: int) -> list[str]:
+def _publish_time_label(control) -> str:
+    if control is None:
+        return ""
+    for label in _control_labels(control):
+        value = str(label).strip()
+        if value == "今天" or _PUBLISH_TIME_RE.search(value):
+            return value
+    return ""
+
+
+def _card_publish_time_hint(card) -> str:
+    """Read date labels exposed by the card's parent or its immediate next sibling."""
+    try:
+        parent = card.GetParentControl()
+    except Exception:
+        parent = None
+    if parent is None:
+        return ""
+
+    parent_label = _publish_time_label(parent)
+    if parent_label:
+        return parent_label
+
+    try:
+        siblings = list(parent.GetChildren())
+    except Exception:
+        return ""
+    card_index = next(
+        (index for index, sibling in enumerate(siblings) if sibling is card or sibling == card),
+        None,
+    )
+    if card_index is None or card_index + 1 >= len(siblings):
+        return ""
+
+    following = siblings[card_index + 1]
+    if (
+        _safe_attr(following, "ControlTypeName") == "TextControl"
+        and not _safe_attr(following, "ClassName")
+    ):
+        return _publish_time_label(following)
+    return ""
+
+
+def _article_cards(hwnd: int) -> list[tuple[str, str]]:
+    """Return card names together with dates exposed by their UIA sibling/container."""
     window = _article_window(hwnd)
-    names: list[str] = []
+    cards: list[tuple[str, str]] = []
     for child in _walk_controls(window, max_depth=26):
         try:
             if is_article_card(
                 child.ControlTypeName, child.ClassName or "", child.Name or ""
             ):
-                names.append(child.Name)
+                cards.append((child.Name, _card_publish_time_hint(child)))
         except Exception:
             pass
-    return names
+    return cards
 
 
-def scroll_profile(hwnd: int, times: int = 3) -> None:
-    auto = _require_uia()
+def scroll_profile(
+    hwnd: int,
+    times: int = 3,
+    *,
+    background: bool = True,
+) -> None:
     window = _article_window(hwnd)
-    rect = window.BoundingRectangle
-    auto.SetCursorPos((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
-    for _ in range(max(times, 0)):
-        auto.WheelDown(3, waitTime=0.8)
+    _scroll_container(window, background=background, times=times)
 
 
 def collect_account_profile(
@@ -492,10 +828,19 @@ def collect_account_profile(
     db_path: str | Path | None = None,
     max_scrolls: int = 8,
     state_path: str | Path | None = DEFAULT_STATE,
+    background: bool = True,
+    initial_hwnds: set[int] | list[int] | tuple[int, ...] | None = None,
+    minimize_on_finish: bool = False,
 ) -> ProfileCollection:
     """Search and collect one public account, failing closed on identity or gates."""
     result = ProfileCollection(account=account, hwnd=int(hwnd))
     result.started_at = utc_now_iso()
+    protected_hwnds = (
+        {int(value) for value in initial_hwnds}
+        if initial_hwnds is not None
+        else snapshot_wechatappex_hwnds()
+    )
+    protected_hwnds.add(int(hwnd))
     result.ui_variant = PROFILE_UI_VARIANTS.get(
         account, {"verified": False, "note": "best-effort: structure detected at runtime"}
     )
@@ -508,7 +853,7 @@ def collect_account_profile(
             result.save_error = f"safety_prompt:{prompt}"
             return result
 
-        if not submit_account_search(hwnd, account):
+        if not submit_account_search(hwnd, account, background=background):
             result.status = "failed"
             result.save_error = "search_box_not_focusable"
             return result
@@ -519,7 +864,7 @@ def collect_account_profile(
             result.save_error = f"safety_prompt:{prompt}"
             return result
 
-        open_status = open_account_profile(hwnd, account)
+        open_status = open_account_profile(hwnd, account, background=background)
         if open_status != "opened":
             result.status = "blocked" if open_status == "blocked" else "account_mismatch"
             result.save_error = open_status
@@ -531,7 +876,7 @@ def collect_account_profile(
             result.save_error = f"safety_prompt:{prompt}"
             return result
 
-        has_tab = open_articles_tab(hwnd)
+        has_tab = open_articles_tab(hwnd, background=background)
         result.ui_variant = dict(result.ui_variant, articles_tab_found=has_tab)
         if not has_tab:
             result.status = "failed"
@@ -542,8 +887,8 @@ def collect_account_profile(
         seen: dict[str, dict] = {}
         last_count, stable = -1, 0
         for _ in range(max(max_scrolls, 1)):
-            for name in _article_cards(hwnd):
-                parsed = parse_article_card(name)
+            for name, publish_time_hint in _article_cards(hwnd):
+                parsed = parse_article_card(name, publish_time_hint=publish_time_hint)
                 key = re.sub(r"\s+", "", parsed["title"]).casefold()
                 if key and key not in seen:
                     seen[key] = parsed
@@ -562,18 +907,38 @@ def collect_account_profile(
             else:
                 stable = 0
             last_count = count
-            scroll_profile(hwnd, 2)
+            scroll_profile(hwnd, 2, background=background)
 
         result.cards = list(seen.values())
         if result.status != "blocked":
             result.status = "completed" if result.cards else "failed"
             if not result.cards:
                 result.save_error = "no_article_cards_found"
+    except BackgroundActionUnsupported:
+        result.status = "failed"
+        result.save_error = "background_action_unsupported"
     except Exception as exc:
         result.status = "failed"
         result.save_error = f"{type(exc).__name__}: {exc}"
     finally:
         result.finished_at = utc_now_iso()
+        try:
+            result.ui_variant["window_cleanup"] = _close_new_wechatappex_windows(
+                protected_hwnds, keep_hwnd=int(hwnd)
+            )
+        except Exception as exc:
+            result.ui_variant["window_cleanup"] = {
+                "closed_hwnds": [],
+                "errors": [{"error": f"{type(exc).__name__}: {exc}"}],
+            }
+        if minimize_on_finish:
+            try:
+                result.ui_variant["minimized_on_finish"] = minimize_wechatappex_window(
+                    int(hwnd)
+                )
+            except Exception as exc:
+                result.ui_variant["minimized_on_finish"] = False
+                result.ui_variant["minimize_error"] = f"{type(exc).__name__}: {exc}"
 
     if db_path is not None and result.cards:
         try:
