@@ -230,8 +230,6 @@ def _article_window(hwnd: int):
     return _require_uia().ControlFromHandle(int(hwnd))
 
 
-
-
 class BackgroundActionUnsupported(RuntimeError):
     """Raised when an action cannot be completed without taking foreground focus."""
 
