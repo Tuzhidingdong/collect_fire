@@ -218,6 +218,7 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
             account,
             db_path=DEFAULT_DB,
             max_scrolls=args.max_scrolls,
+            state_path=REPO_ROOT / "data/wechat_profile_seen.json",
         )
         summary = result.as_dict()
         results.append(summary)
