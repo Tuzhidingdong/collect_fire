@@ -1031,9 +1031,9 @@ def collect_account_profile(
             protected_hwnds = set()
             snapshot_error = f"{type(exc).__name__}: {exc}"
     protected_hwnds.add(int(hwnd))
-    result.ui_variant = PROFILE_UI_VARIANTS.get(
+    result.ui_variant = dict(PROFILE_UI_VARIANTS.get(
         account, {"verified": False, "note": "best-effort: structure detected at runtime"}
-    )
+    ))
     if snapshot_error:
         result.ui_variant["window_snapshot_error"] = snapshot_error
 
