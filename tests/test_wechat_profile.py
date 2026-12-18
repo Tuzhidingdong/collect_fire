@@ -159,8 +159,6 @@ class ProfileObservationPersistenceTests(unittest.TestCase):
             )
 
 
-
-
 class _FakeInvokePattern:
     def __init__(self):
         self.invoked = False
