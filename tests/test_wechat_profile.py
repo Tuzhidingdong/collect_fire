@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import importlib.util
 import json
 import sqlite3
 import tempfile
@@ -130,7 +132,7 @@ class ProfileObservationPersistenceTests(unittest.TestCase):
                 _save_cards(db_path, "Example Account", [first], state_path)
                 _save_cards(db_path, "Example Account", [second], state_path)
 
-            with sqlite3.connect(db_path) as conn:
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
                 view_rows = conn.execute(
                     """
                     SELECT captured_at, value
@@ -222,19 +224,44 @@ class PublishDateAssociationTests(unittest.TestCase):
         self.assertEqual(card["title"], "Article Today")
         self.assertEqual(card["publish_time"], "2026-12-18")
 
-    def test_article_cards_associate_immediate_date_text_sibling(self):
+    def test_article_cards_associate_preceding_publish_time_group(self):
         card = _FakeControl(
             name="Article A 阅读 25",
             class_name="js_article_card",
             control_type="ButtonControl",
         )
         date_text = _FakeControl(
+            name="12月11日",
+            control_type="TextControl",
+        )
+        publish_time = _FakeControl(
+            class_name="publish_time",
+            control_type="GroupControl",
+            children=[date_text],
+        )
+        list_item = _FakeControl(
+            class_name="list_item",
+            control_type="GroupControl",
+            children=[publish_time, card],
+        )
+        window = _FakeControl(name="browser", children=[list_item])
+
+        with patch("collectfire.wechat_profile._article_window", return_value=window):
+            cards = _article_cards(100)
+
+        self.assertEqual(cards, [("Article A 阅读 25", "12月11日")])
+
+    def test_article_cards_associate_following_text_date_sibling(self):
+        card = _FakeControl(
+            name="Article B 阅读 18",
+            class_name="js_article_card",
+            control_type="ButtonControl",
+        )
+        date_text = _FakeControl(
             name="今天",
-            class_name="",
             control_type="TextControl",
         )
         container = _FakeControl(
-            name="",
             class_name="article-card-container",
             children=[card, date_text],
         )
@@ -243,7 +270,7 @@ class PublishDateAssociationTests(unittest.TestCase):
         with patch("collectfire.wechat_profile._article_window", return_value=window):
             cards = _article_cards(100)
 
-        self.assertEqual(cards, [("Article A 阅读 25", "今天")])
+        self.assertEqual(cards, [("Article B 阅读 18", "今天")])
 
     def test_today_publish_date_and_elapsed_hours_are_persisted(self):
         card = parse_article_card(
@@ -261,7 +288,7 @@ class PublishDateAssociationTests(unittest.TestCase):
             ):
                 _save_cards(db_path, "Example Account", [card], None)
 
-            with sqlite3.connect(db_path) as conn:
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
                 publish_time = conn.execute(
                     "SELECT publish_time FROM articles"
                 ).fetchone()[0]
@@ -367,6 +394,40 @@ class AccountIdentityAndBackgroundTests(unittest.TestCase):
         self.assertFalse(profile_failure_limit_reached(2))
         self.assertTrue(profile_failure_limit_reached(3))
         self.assertTrue(profile_failure_limit_reached(4))
+
+
+class ProfileCliOptionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cli_path = (
+            Path(__file__).resolve().parents[1]
+            / ".agents" / "skills" / "collect-fire" / "scripts" / "collectfire_cli.py"
+        )
+        spec = importlib.util.spec_from_file_location("collectfire_cli_for_tests", cli_path)
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load CLI module from {cli_path}")
+        cls.cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.cli)
+
+    def test_profile_commands_default_to_foreground_and_minimize(self):
+        parser = self.cli.build_parser()
+        argument_sets = (
+            ["profile-collect", "--hwnd", "123", "--account", "Example Account"],
+            ["profile-batch"],
+        )
+        for argv in argument_sets:
+            with self.subTest(command=argv[0]):
+                args = parser.parse_args(argv)
+                self.assertFalse(args.background)
+                self.assertTrue(args.minimize_on_finish)
+
+    def test_background_and_no_minimize_are_explicit_opt_ins(self):
+        args = self.cli.build_parser().parse_args([
+            "profile-collect", "--hwnd", "123", "--account", "Example Account",
+            "--background", "--no-minimize",
+        ])
+        self.assertTrue(args.background)
+        self.assertFalse(args.minimize_on_finish)
 
 
 class WeChatAppExWindowLifecycleTests(unittest.TestCase):
