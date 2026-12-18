@@ -90,8 +90,10 @@ def normalize_text(value: str | None) -> str:
 def normalize_account_name(value: str | None) -> str:
     """Normalize visible account labels without accepting partial-name matches."""
     text = unicodedata.normalize("NFKC", normalize_text(value))
-    text = re.sub(r"^公众号[\s:：|·•\-]*", "", text)
-    text = re.sub(r"[\s:：|·•\-]*公众号$", "", text)
+    # Remove only clearly separated UI labels. Do not strip a suffix that may
+    # legitimately be part of an Official Account's real display name.
+    text = re.sub(r"^公众号[\s:：|·•\-]+", "", text)
+    text = re.sub(r"[\s:：|·•\-]+公众号$", "", text)
     return re.sub(r"\s+", "", text).casefold()
 
 
