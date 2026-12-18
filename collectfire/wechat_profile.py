@@ -262,7 +262,7 @@ def _post_message(hwnd: int, message: int, wparam: int = 0, lparam: int = 0) -> 
 
         return bool(
             ctypes.windll.user32.PostMessageW(
-                int(hwnd), int(message), ctypes.c_size_t(wparam),
+                ctypes.c_void_p(int(hwnd)), int(message), ctypes.c_size_t(wparam),
                 ctypes.c_ssize_t(lparam),
             )
         )
@@ -303,10 +303,18 @@ def _activate_control(control, *, background: bool = True) -> bool:
     handle = _native_hwnd(control)
     if handle:
         try:
+            import ctypes
+            from ctypes import wintypes
+
             rect = control.BoundingRectangle
-            width = max(1, int(rect.right - rect.left))
-            height = max(1, int(rect.bottom - rect.top))
-            lparam = (((height // 2) & 0xFFFF) << 16) | ((width // 2) & 0xFFFF)
+            point = wintypes.POINT(
+                (int(rect.left) + int(rect.right)) // 2,
+                (int(rect.top) + int(rect.bottom)) // 2,
+            )
+            ctypes.windll.user32.ScreenToClient(
+                ctypes.c_void_p(handle), ctypes.byref(point)
+            )
+            lparam = (((int(point.y) & 0xFFFF) << 16) | (int(point.x) & 0xFFFF))
             if (
                 _post_message(handle, 0x0201, 0x0001, lparam)
                 and _post_message(handle, 0x0202, 0, lparam)
@@ -437,7 +445,8 @@ def minimize_wechatappex_window(hwnd: int) -> bool:
     try:
         import ctypes
 
-        return bool(ctypes.windll.user32.ShowWindow(int(hwnd), 6))
+        ctypes.windll.user32.ShowWindow(ctypes.c_void_p(int(hwnd)), 6)
+        return True
     except Exception:
         return False
 
@@ -835,15 +844,21 @@ def collect_account_profile(
     """Search and collect one public account, failing closed on identity or gates."""
     result = ProfileCollection(account=account, hwnd=int(hwnd))
     result.started_at = utc_now_iso()
-    protected_hwnds = (
-        {int(value) for value in initial_hwnds}
-        if initial_hwnds is not None
-        else snapshot_wechatappex_hwnds()
-    )
+    snapshot_error = ""
+    if initial_hwnds is not None:
+        protected_hwnds = {int(value) for value in initial_hwnds}
+    else:
+        try:
+            protected_hwnds = snapshot_wechatappex_hwnds()
+        except Exception as exc:
+            protected_hwnds = set()
+            snapshot_error = f"{type(exc).__name__}: {exc}"
     protected_hwnds.add(int(hwnd))
     result.ui_variant = PROFILE_UI_VARIANTS.get(
         account, {"verified": False, "note": "best-effort: structure detected at runtime"}
     )
+    if snapshot_error:
+        result.ui_variant["window_snapshot_error"] = snapshot_error
 
     try:
         _article_window(hwnd)
