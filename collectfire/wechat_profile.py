@@ -252,6 +252,13 @@ def _is_offscreen(control) -> bool:
         return True
 
 
+def _safe_attr(control, name: str, default=""):
+    try:
+        return getattr(control, name)
+    except Exception:
+        return default
+
+
 def _control_labels(control) -> list[str]:
     labels = []
     for attr in ("Name", "HelpText", "ItemStatus", "Title"):
@@ -358,8 +365,8 @@ def open_account_profile(hwnd: int, account: str, *, timeout_s: float = 15.0) ->
         controls = list(_walk_controls(window))
         headers = [
             control for control in controls
-            if getattr(control, "ClassName", "") == "header-detail"
-            and getattr(control, "ControlTypeName", "") == "ButtonControl"
+            if _safe_attr(control, "ClassName") == "header-detail"
+            and _safe_attr(control, "ControlTypeName") == "ButtonControl"
             and not _is_offscreen(control)
         ]
         exact_headers = [
@@ -373,7 +380,7 @@ def open_account_profile(hwnd: int, account: str, *, timeout_s: float = 15.0) ->
             header = exact_headers[0]
             avatars = [
                 child for child in _walk_controls(header)
-                if getattr(child, "ClassName", "") == "account-header-icon"
+                if _safe_attr(child, "ClassName") == "account-header-icon"
                 and not _is_offscreen(child)
             ]
             if len(avatars) > 1:
@@ -386,7 +393,7 @@ def open_account_profile(hwnd: int, account: str, *, timeout_s: float = 15.0) ->
         # accessible title or a nearby ancestor title exactly matches the account.
         avatars = [
             control for control in controls
-            if getattr(control, "ClassName", "") == "account-header-icon"
+            if _safe_attr(control, "ClassName") == "account-header-icon"
             and not _is_offscreen(control)
         ]
         exact_avatars = [
