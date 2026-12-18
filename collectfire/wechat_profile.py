@@ -1006,7 +1006,9 @@ def _article_cards(hwnd: int) -> list[tuple[str, str]]:
             # Reuse this exact child list when the main traversal reaches current.
             prefetched_children[id(current)] = nested
             for child in nested:
-                if _safe_attr(child, "ControlTypeName") in {"GroupControl", "TextControl"}:
+                if _safe_attr(child, "ControlTypeName") in {
+                    "GroupControl", "TextControl"
+                }:
                     pending.append((child, depth + 1))
         return ""
 
