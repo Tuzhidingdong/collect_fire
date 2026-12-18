@@ -36,13 +36,15 @@ from collectfire.quality import (  # noqa: E402
     stratified_sample,
 )
 from collectfire.uia import enumerate_weixin_windows, read_snapshot, verify_window  # noqa: E402
-from collectfire.wechat_profile import collect_account_profile  # noqa: E402
+from collectfire.wechat_profile import (  # noqa: E402
+    collect_account_profile,
+    minimize_wechatappex_window,
+    profile_failure_limit_reached,
+    snapshot_wechatappex_hwnds,
+)
 
 DEFAULT_DB = REPO_ROOT / "data/collectfire.sqlite3"
 PROFILE_BATCH_STATE = REPO_ROOT / "data/profile_batch_state.json"
-MAX_CONSECUTIVE_PROFILE_FAILURES = 3
-
-
 def _read_rows(path: Path) -> list[dict]:
     with path.open("r", encoding="utf-8-sig", newline="") as fh:
         return list(csv.DictReader(fh))
@@ -118,6 +120,8 @@ def cmd_profile_collect(args: argparse.Namespace) -> int:
         args.hwnd, args.account,
         db_path=None if args.no_save else args.db,
         max_scrolls=args.max_scrolls,
+        background=getattr(args, "background", True),
+        minimize_on_finish=getattr(args, "minimize_on_finish", False),
     )
     _print(result.as_dict())
     for card in result.cards:
@@ -191,7 +195,9 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
         if args.delay is not None and args.delay < 0:
             raise ValueError("--delay must be >= 0")
         state = _load_profile_batch_state()
+        initial_hwnds = snapshot_wechatappex_hwnds()
         hwnd = _profile_browser_hwnd()
+        initial_hwnds.add(hwnd)
     except Exception as exc:
         _print({"status": "failed", "error": f"{type(exc).__name__}: {exc}"})
         return 2
@@ -219,6 +225,8 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
             db_path=DEFAULT_DB,
             max_scrolls=args.max_scrolls,
             state_path=REPO_ROOT / "data/wechat_profile_seen.json",
+            background=getattr(args, "background", True),
+            initial_hwnds=initial_hwnds,
         )
         summary = result.as_dict()
         results.append(summary)
@@ -232,6 +240,8 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
         try:
             _write_profile_batch_state(state)
         except Exception as exc:
+            if getattr(args, "minimize_on_finish", False):
+                minimize_wechatappex_window(hwnd)
             _print({
                 "status": "failed",
                 "error": f"cannot write local resume state: {type(exc).__name__}: {exc}",
@@ -247,15 +257,19 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
             completed_keys.add(account_key)
         else:
             consecutive_failures += 1
-            if consecutive_failures >= MAX_CONSECUTIVE_PROFILE_FAILURES:
-                stopped_reason = (
-                    f"{MAX_CONSECUTIVE_PROFILE_FAILURES} consecutive account failures"
-                )
+            if profile_failure_limit_reached(consecutive_failures):
+                stopped_reason = "3 consecutive account failures"
                 break
 
         if index < len(accounts) - 1:
             delay = args.delay if args.delay is not None else random.uniform(5.0, 8.0)
             time.sleep(delay)
+
+    if getattr(args, "minimize_on_finish", False):
+        try:
+            minimize_wechatappex_window(hwnd)
+        except Exception as exc:
+            stopped_reason = stopped_reason or f"minimize_failed: {type(exc).__name__}: {exc}"
 
     _print({
         "status": "stopped" if stopped_reason else "completed",
@@ -320,6 +334,23 @@ def cmd_quality(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_profile_interaction_options(parser: argparse.ArgumentParser) -> None:
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--background", dest="background", action="store_true",
+        help="use UIA patterns and posted messages without taking foreground focus (default)",
+    )
+    mode.add_argument(
+        "--allow-focus-steal", dest="background", action="store_false",
+        help="allow foreground activation and coordinate input when a pattern is unavailable",
+    )
+    parser.set_defaults(background=True)
+    parser.add_argument(
+        "--minimize-on-finish", action="store_true",
+        help="minimize the original WeChatAppEx article-browser window after collection",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="collectfire training-data collection")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -368,6 +399,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", type=Path, default=DEFAULT_DB)
     p.add_argument("--max-scrolls", type=int, default=8)
     p.add_argument("--no-save", action="store_true")
+    _add_profile_interaction_options(p)
     p.set_defaults(func=cmd_profile_collect)
 
     p = sub.add_parser("profile-batch")
@@ -379,6 +411,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="seconds between accounts; default is randomized between 5 and 8 seconds",
     )
     p.add_argument("--resume", action="store_true")
+    _add_profile_interaction_options(p)
     p.set_defaults(func=cmd_profile_batch)
 
     p = sub.add_parser("benchmark")
