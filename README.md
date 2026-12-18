@@ -6,8 +6,10 @@ The dataset's modeling fields are **article title** and **read count**. Account 
 
 ## What it does
 
-- Discovers public WeChat article results from Sogou Weixin search pages.
-- Filters by a reviewed account name when `--account` is supplied.
+- Discovers public WeChat article results from the current Sogou Weixin vertical page with a normal Playwright-driven browser (system Edge).
+- Filters by a reviewed peer-account whitelist (`data/accounts.csv`).
+- Collects public album pages by scrolling until all items load.
+- Dedupes by account + title + publish date, resumes from a state file, and exports CSV.
 - Parses locally exported HAR files and extracts only `appmsgstat.read_num` from captured `/mp/getappmsgext` responses.
 - Matches read-count snapshots to article URLs using `__biz`, `mid`, and `idx`.
 - Exports CSV and preserves missing values as blank.
@@ -17,7 +19,15 @@ The dataset's modeling fields are **article title** and **read count**. Account 
 ```bash
 python -m pip install -r requirements.txt
 python .agents/skills/collect-fire/scripts/wechat_title_views_collector.py search \
-  --query "材料科学" --query "电化学" --pages 2 --out data/articles.csv
+  --query "材料科学" --query "电化学" --pages 1 --out data/articles.csv
+```
+
+Public album collection:
+
+```bash
+python .agents/skills/collect-fire/scripts/wechat_title_views_collector.py album \
+  --url "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=...&action=getalbum&album_id=..." \
+  --out data/album_articles.csv
 ```
 
 After the user manually opens selected articles in their normal WeChat session and exports a local HAR containing response bodies:
@@ -34,11 +44,14 @@ python .agents/skills/collect-fire/scripts/wechat_title_views_collector.py merge
 python -m unittest discover -s tests -v
 ```
 
+The tests cover the current Sogou result-card DOM, album items, whitelist filtering, state resume, CSV dedupe, and the HAR read-count parser.
+
 ## Important limits
 
-- Public search indexing is incomplete and may change or challenge automated requests.
-- Ordinary desktop HTML does not reliably expose actual read counts.
+- Public search indexing is incomplete and may change, rate-limit, or challenge automated requests.
+- Ordinary desktop HTML does not reliably expose actual read counts. Anonymous Edge captures contain `/mp/getappmsgext` but omit `appmsgstat`.
 - A numeric read count is included only when a local captured response actually contains `appmsgstat.read_num`.
+- Full account history (`mp/profile_ext`) requires the WeChat client.
 - Do not bypass CAPTCHA, login, rate limits, or access controls; do not replay private requests.
 - HAR files can contain session credentials. Keep them local and never commit/upload/share them.
 - The tool is free and local; it does not call paid APIs.

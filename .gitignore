@@ -4,5 +4,6 @@ __pycache__/
 venv/
 .env
 captures/
-data/
+data/*
+!data/accounts.csv
 output/

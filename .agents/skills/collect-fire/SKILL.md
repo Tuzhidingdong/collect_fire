@@ -9,7 +9,7 @@ description: Collect public WeChat Official Account article titles and reader-vi
 
 Build a narrow, reproducible dataset for accounts whose readers overlap with the **成核生长** audience. The core modeling fields are `title` and `views`; `account`, `publish_time`, `article_url`, `source`, `view_status`, and `captured_at` are provenance and matching fields.
 
-This skill is deliberately not a general WeChat crawler. Keep a curated account allowlist and domain-specific search terms. Start with materials science, chemistry, electrochemistry, batteries/energy storage, catalysis, crystallization/nucleation, XRD/PDF, electron microscopy, computational materials, and phase-field simulation.
+This skill is deliberately not a general WeChat crawler. Keep a curated account allowlist (`data/accounts.csv`) and domain-specific search terms. Start with materials science, chemistry, electrochemistry, batteries/energy storage, catalysis, crystallization/nucleation, XRD/PDF, electron microscopy, computational materials, and phase-field simulation.
 
 ## Hard constraints
 
@@ -25,38 +25,46 @@ This skill is deliberately not a general WeChat crawler. Keep a curated account 
 
 ### 1. Select peer accounts
 
-1. Search public WeChat-indexed pages using one or more domain terms from `examples/target_keywords.txt`.
-2. Build a human-reviewed account allowlist from accounts that publish recurring materials/chemistry/energy/research-methods content and target researchers or students.
-3. Avoid broad entertainment, general news, recruitment aggregators, and unrelated medical/lifestyle accounts.
-4. Use `--account` to constrain an exact or partial account name when collecting a known account. Do not silently mix unrelated search-result accounts into a training set.
+1. Search public WeChat-indexed pages using domain terms from `examples/target_keywords.txt`.
+2. Review results and extend `data/accounts.csv` with accounts that publish recurring materials/chemistry/energy/research-methods content for researchers or students.
+3. Avoid broad entertainment, general news, recruitment aggregators, libraries, and unrelated medical/lifestyle accounts.
+4. Use the whitelist (default) or `--account` to constrain collection. Use `--all` only for a deliberate discovery pass, then review before adding accounts.
 
 ### 2. Discover article titles and links
 
-Install the small local dependencies:
+Install the local dependencies:
 
 ```bash
 python -m pip install -r requirements.txt
 ```
 
-Run the discovery command (repeat `--query` as needed):
+Search with a normal Playwright-driven browser using the installed system Edge:
 
 ```bash
 python .agents/skills/collect-fire/scripts/wechat_title_views_collector.py search \
-  --query "材料科学" --query "电化学" --query "晶体生长" \
-  --pages 2 --out data/articles.csv
+  --query "材料科学" --query "电化学" --query "电池" \
+  --pages 1 --out data/articles.csv
 ```
 
-For a reviewed account:
+The source is the current public Sogou Weixin vertical page (`www.sogou.com/iweixin`). The old `weixin.sogou.com/weixin` requests path is deprecated because it returns an empty body to non-browser clients. Sogou may show a login gate or CAPTCHA; the command stops with `BLOCKED` and exit code 2. Never try to evade it.
+
+Resume is automatic: `--state data/collect_state.json` records completed queries and seen article keys. Re-running skips completed work and dedupes by account + title + publish date.
+
+### 3. Collect public album articles
+
+Public album pages list articles continuously and can be scrolled without a WeChat login:
 
 ```bash
-python .agents/skills/collect-fire/scripts/wechat_title_views_collector.py search \
-  --query "公众号准确名称" --account "公众号准确名称" \
-  --pages 5 --out data/articles.csv
+python .agents/skills/collect-fire/scripts/wechat_title_views_collector.py album \
+  --url "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=...&action=getalbum&album_id=..." \
+  --max-scrolls 40 --out data/album_articles.csv
 ```
 
-The source is public Sogou Weixin search. It is best-effort, not a complete archive: it may omit accounts/articles, change its HTML, or return a challenge. The script stops on a detected challenge; do not try to evade it.
+The collector scrolls until the item count is stable, parses `li.album__list-item` (`data-title`, `data-link`, `data-msgid`, `data-pos_num`) and writes CSV. Album dates are `MM/DD`; the year is inferred and the raw value is kept in `digest` (`album_date_raw=...`).
 
-### 3. Collect a public read-count snapshot
+Full account history at `mp.weixin.qq.com/mp/profile_ext` requires the WeChat client and is not collected by this skill.
+
+### 4. Collect a public read-count snapshot
 
 The ordinary desktop article HTML does not reliably expose `read_num`. A value is available to this workflow only when it is actually present in a response captured during normal, user-operated article viewing.
 
@@ -65,7 +73,9 @@ The ordinary desktop article HTML does not reliably expose `read_num`. A value i
 3. Keep the HAR in a local ignored directory such as `captures/`. Do not upload or attach it to issues/PRs.
 4. Confirm that it contains `/mp/getappmsgext` entries with `appmsgstat.read_num`. If not present, mark the count unavailable. Do not call that endpoint directly or replay captured requests.
 
-### 4. Merge locally captured counts
+An anonymous Edge HAR that merely contains `/mp/getappmsgext` is **not** a successful read-count capture. Current anonymous desktop responses omit `appmsgstat` entirely.
+
+### 5. Merge locally captured counts
 
 ```bash
 python .agents/skills/collect-fire/scripts/wechat_title_views_collector.py merge-har \
@@ -75,7 +85,7 @@ python .agents/skills/collect-fire/scripts/wechat_title_views_collector.py merge
 
 The parser extracts only `read_num` and the capture timestamp, matching with `(__biz, mid, idx)`. It does not print or persist HAR request headers, cookies, tokens, or POST payloads.
 
-### 5. Quality checks
+### 6. Quality checks
 
 - Check duplicate article URLs and empty titles.
 - Keep `views` numeric only when a numeric `read_num` was present in the captured response.
