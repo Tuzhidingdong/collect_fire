@@ -843,11 +843,13 @@ def collect_account_profile(
     result = ProfileCollection(account=account, hwnd=int(hwnd))
     result.started_at = utc_now_iso()
     snapshot_error = ""
+    cleanup_snapshot_valid = initial_hwnds is not None
     if initial_hwnds is not None:
         protected_hwnds = {int(value) for value in initial_hwnds}
     else:
         try:
             protected_hwnds = snapshot_wechatappex_hwnds()
+            cleanup_snapshot_valid = True
         except Exception as exc:
             protected_hwnds = set()
             snapshot_error = f"{type(exc).__name__}: {exc}"
@@ -935,14 +937,20 @@ def collect_account_profile(
         result.save_error = f"{type(exc).__name__}: {exc}"
     finally:
         result.finished_at = utc_now_iso()
-        try:
-            result.ui_variant["window_cleanup"] = _close_new_wechatappex_windows(
-                protected_hwnds, keep_hwnd=int(hwnd)
-            )
-        except Exception as exc:
+        if cleanup_snapshot_valid:
+            try:
+                result.ui_variant["window_cleanup"] = _close_new_wechatappex_windows(
+                    protected_hwnds, keep_hwnd=int(hwnd)
+                )
+            except Exception as exc:
+                result.ui_variant["window_cleanup"] = {
+                    "closed_hwnds": [],
+                    "errors": [{"error": f"{type(exc).__name__}: {exc}"}],
+                }
+        else:
             result.ui_variant["window_cleanup"] = {
                 "closed_hwnds": [],
-                "errors": [{"error": f"{type(exc).__name__}: {exc}"}],
+                "errors": [{"error": "initial_window_snapshot_unavailable_cleanup_skipped"}],
             }
         if minimize_on_finish:
             try:
