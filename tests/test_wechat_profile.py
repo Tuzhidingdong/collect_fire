@@ -562,6 +562,70 @@ class BrowserTabCleanupTests(unittest.TestCase):
         self.assertIn(baseline_two, root._children)
         self.assertIn(dropdown, root._children)
 
+    def test_close_uses_click_fallback_only_in_foreground_mode(self):
+        class FailingInvokePattern:
+            def Invoke(self):
+                raise RuntimeError("InvokePattern rejected")
+
+        def make_window():
+            root = _FakeControl()
+            clicks = []
+            baseline = _FakeControl(
+                name="original",
+                class_name="Tab",
+                control_type="PaneControl",
+                rect=_FakeRect(10, 0, 150, 36),
+            )
+            extra_close = _FakeControl(
+                name="关闭",
+                class_name="ImageButton",
+                control_type="ButtonControl",
+                invoke_pattern=FailingInvokePattern(),
+            )
+            extra = _FakeControl(
+                name="extra",
+                class_name="Tab",
+                control_type="PaneControl",
+                children=[extra_close],
+                rect=_FakeRect(200, 0, 340, 36),
+            )
+            root._children = [baseline, extra]
+            baseline._parent = root
+            extra._parent = root
+
+            def click_close():
+                clicks.append(True)
+                root._children.remove(extra)
+
+            extra_close.Click = click_close
+            return root, extra_close, clicks
+
+        foreground_root, foreground_button, foreground_clicks = make_window()
+        with patch(
+            "collectfire.wechat_profile._article_window",
+            return_value=foreground_root,
+        ):
+            foreground = _close_extra_browser_tabs(
+                100, baseline_tabs=1, background=False
+            )
+        self.assertEqual(foreground_clicks, [True])
+        self.assertEqual(foreground["closed_tabs"], 1)
+        self.assertEqual(foreground["remaining_tabs"], 1)
+        self.assertEqual(foreground["errors"], [])
+
+        background_root, background_button, background_clicks = make_window()
+        with patch(
+            "collectfire.wechat_profile._article_window",
+            return_value=background_root,
+        ):
+            background = _close_extra_browser_tabs(
+                100, baseline_tabs=1, background=True
+            )
+        self.assertEqual(background_clicks, [])
+        self.assertEqual(background["closed_tabs"], 0)
+        self.assertEqual(background["remaining_tabs"], 2)
+        self.assertEqual(len(background["errors"]), 1)
+
     def test_cleanup_preserves_the_single_initial_tab(self):
         root = _FakeControl()
         tabs = {}
