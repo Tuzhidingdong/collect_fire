@@ -543,11 +543,11 @@ def _header_matches_account(header, target: str) -> bool:
         if control is not header
         and _safe_attr(control, "ControlTypeName") == "TextControl"
     ]
-    if text_controls:
-        return any(
-            normalize_account_name(_safe_attr(control, "Name", "")) == target_key
-            for control in text_controls
-        )
+    if any(
+        normalize_account_name(_safe_attr(control, "Name", "")) == target_key
+        for control in text_controls
+    ):
+        return True
 
     header_name = str(_safe_attr(header, "Name", "") or "")
     header_key = normalize_account_name(header_name)
