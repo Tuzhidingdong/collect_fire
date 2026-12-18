@@ -344,7 +344,10 @@ def _add_profile_interaction_options(parser: argparse.ArgumentParser) -> None:
     )
     mode.add_argument(
         "--foreground", "--allow-focus-steal", dest="background", action="store_false",
-        help="use normal foreground interaction (default; --allow-focus-steal is a compatibility alias)",
+        help=(
+            "use normal foreground interaction (default; "
+            "--allow-focus-steal is a compatibility alias)"
+        ),
     )
     parser.set_defaults(background=False)
 
