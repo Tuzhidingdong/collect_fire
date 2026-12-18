@@ -40,6 +40,7 @@ from collectfire.wechat_profile import (  # noqa: E402
     collect_account_profile,
     minimize_wechatappex_window,
     profile_failure_limit_reached,
+    snapshot_browser_tab_count,
     snapshot_wechatappex_hwnds,
 )
 
@@ -200,6 +201,7 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
         initial_hwnds = snapshot_wechatappex_hwnds()
         hwnd = _profile_browser_hwnd()
         initial_hwnds.add(hwnd)
+        baseline_tabs = snapshot_browser_tab_count(hwnd)
     except Exception as exc:
         _print({"status": "failed", "error": f"{type(exc).__name__}: {exc}"})
         return 2
@@ -229,6 +231,7 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
             state_path=REPO_ROOT / "data/wechat_profile_seen.json",
             background=getattr(args, "background", False),
             initial_hwnds=initial_hwnds,
+            baseline_tabs=baseline_tabs,
         )
         summary = result.as_dict()
         results.append(summary)
@@ -242,7 +245,7 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
         try:
             _write_profile_batch_state(state)
         except Exception as exc:
-            if getattr(args, "minimize_on_finish", False):
+            if getattr(args, "minimize_on_finish", True):
                 minimize_wechatappex_window(hwnd)
             _print({
                 "status": "failed",
@@ -267,7 +270,7 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
             delay = args.delay if args.delay is not None else random.uniform(5.0, 8.0)
             time.sleep(delay)
 
-    if getattr(args, "minimize_on_finish", False):
+    if getattr(args, "minimize_on_finish", True):
         try:
             minimize_wechatappex_window(hwnd)
         except Exception as exc:
