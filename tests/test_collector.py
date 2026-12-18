@@ -119,6 +119,14 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(rows[0]["source"], collector.ALBUM_SOURCE)
         self.assertIn("album_date_raw=11/17", rows[0]["digest"])
 
+    def test_normalize_article_url_preserves_query_parameters(self):
+        raw = "http://mp.weixin.qq.com/s?src=11&timestamp=1797587768&ver=7156&signature=abc"
+        self.assertEqual(collector.normalize_article_url(raw), raw)
+        self.assertEqual(
+            collector.normalize_article_url("https://mp.weixin.qq.com/s?a=1&amp;b=2"),
+            "https://mp.weixin.qq.com/s?a=1&b=2",
+        )
+
     def test_csv_roundtrip_and_dedupe(self):
         row = collector.make_row(
             account="芯的未来",

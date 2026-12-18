@@ -29,3 +29,35 @@ py .agents/skills/collect-fire/scripts/wechat_title_views_collector.py search --
 ```
 
 See `.agents/skills/collect-fire/USAGE.md` and `.agents/tasks/uia-read-count-collector.md`.
+
+## Training-data collection system (`collectfire/`)
+
+Local SQLite pipeline that keeps public article metadata and append-only metric
+observations. Real data stays in gitignored `data/`; only code, tests and the
+sanitized report are committed.
+
+```powershell
+# schema + CSV export
+py .agents/skills/collect-fire/scripts/collectfire_cli.py init-db
+py .agents/skills/collect-fire/scripts/collectfire_cli.py export-csv --out-dir data/export
+
+# public discovery (normal headed Edge session; stops on CAPTCHA)
+py .agents/skills/collect-fire/scripts/collectfire_cli.py discover `
+  --query "电化学" --out data/discovery.csv
+
+# ingest discovered rows (content fetch respects WeChat gates)
+py .agents/skills/collect-fire/scripts/collectfire_cli.py ingest --csv data/discovery.csv
+
+# Weixin in-app browser read counts (manual open required; UIA only)
+py .agents/skills/collect-fire/scripts/collectfire_cli.py uia-windows
+py .agents/skills/collect-fire/scripts/collectfire_cli.py uia-read --hwnd <HWND> --title "<exact title>"
+
+# real benchmark (per-article timings, percentiles, 100/500 projections)
+py .agents/skills/collect-fire/scripts/collectfire_cli.py benchmark `
+  --csv data/discovery.csv --limit 20 --discovery-per-article 5.1
+```
+
+Design rules: `metrics` is append-only; a metric that is not visible is stored
+as NULL with `availability_status=not_visible` (never 0); `10万+` is stored as
+`censored`; CAPTCHA/login gates are reported as `blocked` and never bypassed.
+The 2026-12-18 acceptance is in `reports/acceptance_20261218.json`.

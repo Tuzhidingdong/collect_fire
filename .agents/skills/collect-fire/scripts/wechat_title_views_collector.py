@@ -67,6 +67,11 @@ def normalize_account(value: str | None) -> str:
     return re.sub(r"\s+", "", value or "").casefold()
 
 
+def normalize_article_url(value: str | None) -> str:
+    """Undo only double-escaped ampersands; never treat ``&timestamp`` as ``&times``."""
+    return (value or "").strip().replace("&amp;", "&")
+
+
 def to_iso_timestamp(value: str | None) -> str:
     if not value:
         return ""
@@ -188,7 +193,7 @@ def make_row(
         "title": clean_text(title),
         "views": views,
         "publish_time": publish_time,
-        "article_url": html.unescape(article_url or "").strip(),
+        "article_url": normalize_article_url(article_url),
         "source": source,
         "view_status": view_status,
         "captured_at": captured_at,
