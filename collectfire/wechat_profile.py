@@ -770,18 +770,32 @@ def wait_for_cards(hwnd: int, *, timeout_s: float = 15.0) -> bool:
     return False
 
 
-def _publish_time_label(control) -> str:
+def _publish_time_label(control, *, max_depth: int = 2) -> str:
+    """Find a visible publication label on a control or nearby UIA text descendants."""
     if control is None:
         return ""
-    for label in _control_labels(control):
-        value = str(label).strip()
-        if value == "今天" or _PUBLISH_TIME_RE.search(value):
-            return value
+
+    pending = [(control, 0)]
+    while pending:
+        current, depth = pending.pop()
+        for label in _control_labels(current):
+            value = str(label).strip()
+            if value == "今天" or _PUBLISH_TIME_RE.search(value):
+                return value
+        if depth >= max_depth:
+            continue
+        try:
+            children = list(current.GetChildren())
+        except Exception:
+            continue
+        for child in reversed(children):
+            if _safe_attr(child, "ControlTypeName") in {"GroupControl", "TextControl"}:
+                pending.append((child, depth + 1))
     return ""
 
 
 def _card_publish_time_hint(card) -> str:
-    """Read date labels exposed by the card's parent or its immediate next sibling."""
+    """Associate a card with a date GroupControl/TextControl on either side of it."""
     try:
         parent = card.GetParentControl()
     except Exception:
@@ -789,7 +803,8 @@ def _card_publish_time_hint(card) -> str:
     if parent is None:
         return ""
 
-    parent_label = _publish_time_label(parent)
+    # The parent may expose a date directly; do not descend into the card itself.
+    parent_label = _publish_time_label(parent, max_depth=0)
     if parent_label:
         return parent_label
 
@@ -801,15 +816,28 @@ def _card_publish_time_hint(card) -> str:
         (index for index, sibling in enumerate(siblings) if sibling is card or sibling == card),
         None,
     )
-    if card_index is None or card_index + 1 >= len(siblings):
+    if card_index is None:
         return ""
 
-    following = siblings[card_index + 1]
-    if (
-        _safe_attr(following, "ControlTypeName") == "TextControl"
-        and not _safe_attr(following, "ClassName")
-    ):
-        return _publish_time_label(following)
+    # Inspect the closest siblings on both sides. Explicit publish_time groups
+    # take precedence over other nearby groups/text labels.
+    candidate_indices = list(range(card_index - 1, -1, -1))
+    candidate_indices.extend(range(card_index + 1, len(siblings)))
+    candidate_indices = [
+        index for index in candidate_indices
+        if _safe_attr(siblings[index], "ControlTypeName") in {"GroupControl", "TextControl"}
+    ]
+    candidate_indices.sort(
+        key=lambda index: (
+            0 if "publish_time" in str(_safe_attr(siblings[index], "ClassName", "")).casefold() else 1,
+            abs(index - card_index),
+        )
+    )
+
+    for index in candidate_indices:
+        label = _publish_time_label(siblings[index], max_depth=2)
+        if label:
+            return label
     return ""
 
 
