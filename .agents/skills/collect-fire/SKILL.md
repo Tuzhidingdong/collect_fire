@@ -1,113 +1,126 @@
 ---
 name: collect-fire
-description: Collect public WeChat Official Account article titles and reader-visible read-count snapshots for a curated set of materials, chemistry, energy, crystallography, microscopy, and research-methods accounts. Use when asked to discover peer accounts, harvest their public article titles, parse locally captured WeChat article statistics, or build a title-to-views dataset. Do not use for all-WeChat crawling or paid data services.
+description: Collect public WeChat Official Account article titles and visible read counts for a curated set of materials, chemistry, energy, crystallography, microscopy, and research-methods accounts. Use when discovering peer accounts, collecting public article titles, reading visible WeChat in-app-browser article counters through Windows UI Automation, or building a title-to-views dataset. Never use paid APIs or bypass access controls.
 ---
 
-# collect-fire — WeChat title + views collection
+# collect-fire — peer article title + views collection
 
 ## Goal
 
-Build a narrow, reproducible dataset for accounts whose readers overlap with the **成核生长** audience. The core modeling fields are `title` and `views`; `account`, `publish_time`, `article_url`, `source`, `view_status`, and `captured_at` are provenance and matching fields.
+Build a narrow dataset for public accounts whose readers overlap with **成核生长**. The model's primary fields are `title` and `views`. Account name, publication date, article URL, source, capture timestamp, and matching status are provenance fields needed to deduplicate and compare counts fairly.
 
-This skill is deliberately not a general WeChat crawler. Keep a curated account allowlist (`data/accounts.csv`) and domain-specific search terms. Start with materials science, chemistry, electrochemistry, batteries/energy storage, catalysis, crystallization/nucleation, XRD/PDF, electron microscopy, computational materials, and phase-field simulation.
+Scope: materials science, chemistry, electrochemistry, batteries/energy storage, catalysis, crystallization/nucleation, XRD/PDF, electron microscopy, computational materials, and phase-field simulation. Keep the curated peer allowlist in `data/accounts.csv`.
+
+## Verified collection routes
+
+1. **Article discovery:** Playwright + installed system Edge through the current public Sogou Weixin page `www.sogou.com/iweixin`. The 2026-12-18 local acceptance collected 401 unique article rows from 8 domain queries in a normal user-operated browser session. Headless automation can trigger CAPTCHA; stop on any challenge.
+2. **Public collections/albums:** Playwright scrolls public album pages until item count stabilizes. Local acceptance retrieved DFT茶水间 108/108 and 芯的未来 10/10.
+3. **Read count:** The proven current path is Windows UI Automation (UIA) reading the **visible article content in the Weixin in-app browser window**. The local acceptance read two public articles as 阅读 4 and 阅读 65 (one also displayed 赞 1). This is a user-visible UI snapshot, not a raw API response. The anonymous Edge `getappmsgext` HAR route returned no `appmsgstat.read_num` in 6 tested public article opens and is not the primary read-count method.
 
 ## Hard constraints
 
-- No paid API, paid dataset, subscription, or credit purchase.
-- Use public search pages and normal user-operated browsing only. Respect site terms, rate limits, and robots/access restrictions.
-- If a site presents a CAPTCHA, login wall, rate-limit page, or anti-bot challenge, stop that source. Do not bypass it, rotate identities/proxies, spoof mobile clients, or replay private endpoints.
-- Do not request, print, upload, commit, or send the user's WeChat cookies, `appmsg_token`, `key`, `uin`, HAR, browser profile, or other session material.
-- HAR files can contain credentials. They must remain on the user's local machine, be excluded from Git, and be parsed locally. The parser reads the response's `appmsgstat.read_num` and uses request identifiers only to match the response to an article; it does not export request headers or tokens.
-- Never infer a numeric read count from `10万+`, missing fields, search rank, likes, or third-party estimates. Preserve missing counts as blank and set `view_status` accordingly.
-- Store only the fields needed for the user's stated analysis. Do not collect commenter identities or personal data.
+- No paid API, paid data, subscription, or credit purchase.
+- Use public pages and normal user-operated WeChat browsing only. Respect source terms, rate limits, and access controls.
+- Stop when Sogou or WeChat shows CAPTCHA, login gates, or anti-bot restrictions. Never bypass, rotate identities/proxies, spoof clients, replay private endpoints, or automate login.
+- UIA must be scoped to the verified Weixin **article browser window** only. Never inspect the WeChat main/chat window, chat list, message content, contacts, notifications, or unrelated windows.
+- Do not export, print, upload, commit, or transmit cookies, tokens, authorization headers, browser profiles, HAR files, or other session material.
+- Do not install proxy root certificates, TLS interception tools, or alter WeChat/browser security settings.
+- Do not infer a count when the UI does not show one. Keep `views` blank and record the reason.
+- Do not interpret `10万+` as an exact 100,000. Preserve it as a threshold/censored display value and exclude it from exact-numeric regression unless using a censored-target method.
+- Capture only article title and visible counter text needed for this task. Do not persist the full UIA tree or unrelated page text.
 
 ## Workflow
 
-### 1. Select peer accounts
+### 1. Discover and curate peer accounts
 
-1. Search public WeChat-indexed pages using domain terms from `examples/target_keywords.txt`.
-2. Review results and extend `data/accounts.csv` with accounts that publish recurring materials/chemistry/energy/research-methods content for researchers or students.
-3. Avoid broad entertainment, general news, recruitment aggregators, libraries, and unrelated medical/lifestyle accounts.
-4. Use the whitelist (default) or `--account` to constrain collection. Use `--all` only for a deliberate discovery pass, then review before adding accounts.
+Use domain terms from `examples/target_keywords.txt`. Review candidate accounts and update `data/accounts.csv`. Do not treat every search result as a peer account. The current 140-account allowlist is a seed list that can be refined.
 
-### 2. Discover article titles and links
+### 2. Collect article titles and URLs
 
-Install the local dependencies:
+Use the local collector with Playwright and the installed system Edge:
 
-```bash
-python -m pip install -r requirements.txt
-```
-
-Search with a normal Playwright-driven browser using the installed system Edge:
-
-```bash
-python .agents/skills/collect-fire/scripts/wechat_title_views_collector.py search \
-  --query "材料科学" --query "电化学" --query "电池" \
+```powershell
+py .agents/skills/collect-fire/scripts/wechat_title_views_collector.py search `
+  --query "材料科学" --query "电化学" --query "电池" `
   --pages 1 --out data/articles.csv
 ```
 
-The source is the current public Sogou Weixin vertical page (`www.sogou.com/iweixin`). The old `weixin.sogou.com/weixin` requests path is deprecated because it returns an empty body to non-browser clients. Sogou may show a login gate or CAPTCHA; the command stops with `BLOCKED` and exit code 2. Never try to evade it.
+Use `--whitelist data/accounts.csv` by default; use `--all` only for an intentional discovery pass. The old Requests endpoint `weixin.sogou.com/weixin` is deprecated. The current browser route is `www.sogou.com/iweixin`. The script stops with `BLOCKED` on CAPTCHA/login gates. Do not change browser identity or retry to evade them.
 
-Resume is automatic: `--state data/collect_state.json` records completed queries and seen article keys. Re-running skips completed work and dedupes by account + title + publish date.
+For a public album:
 
-### 3. Collect public album articles
-
-Public album pages list articles continuously and can be scrolled without a WeChat login:
-
-```bash
-python .agents/skills/collect-fire/scripts/wechat_title_views_collector.py album \
-  --url "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=...&action=getalbum&album_id=..." \
-  --max-scrolls 40 --out data/album_articles.csv
+```powershell
+py .agents/skills/collect-fire/scripts/wechat_title_views_collector.py album `
+  --url "<public album URL>" --max-scrolls 40 --out data/album_articles.csv
 ```
 
-The collector scrolls until the item count is stable, parses `li.album__list-item` (`data-title`, `data-link`, `data-msgid`, `data-pos_num`) and writes CSV. Album dates are `MM/DD`; the year is inferred and the raw value is kept in `digest` (`album_date_raw=...`).
+### 3. Capture the visible read count through Weixin UIA
 
-Full account history at `mp.weixin.qq.com/mp/profile_ext` requires the WeChat client and is not collected by this skill.
+This is the preferred read-count route, based on the 2026-12-18 Windows acceptance.
 
-### 4. Collect a public read-count snapshot
+1. Use the already running, user-authenticated Weixin client. The user must handle login and any security prompt.
+2. Navigate to a public article in the Weixin **in-app article browser** using normal UI actions.
+3. Locate the exact top-level article-browser window and verify its owning process/window identity. Read only the article content pane within that window.
+4. Use Windows UI Automation to obtain visible text nodes. Extract:
+   - article title (visible page heading or article window title);
+   - visible counter matching `阅读\s*([0-9,]+|10万\+)`;
+   - capture timestamp.
+5. Wait for page navigation to settle. Require the title and counter to remain stable across at least two consecutive UIA reads. Do not accidentally capture the previous article's stale counter.
+6. Match the visible title to the current target CSV row. If it is not an exact unique match, leave the row unmatched; do not guess from sequence alone. If URL is not exposed by UIA, preserve the preselected target URL as provenance only after the visible title confirms the target title.
+7. Append only the selected title, counter, capture timestamp, source `wechat_inapp_uia`, and match status to the local CSV.
 
-The ordinary desktop article HTML does not reliably expose `read_num`. A value is available to this workflow only when it is actually present in a response captured during normal, user-operated article viewing.
+**Important:** The current client exposed visible title/counter through UIA but did not expose the article URL or raw network response. This is sufficient for title + visible-read-count collection when the title uniquely identifies the queued article. It is not proof of access to hidden backend metrics.
 
-1. Open the selected public article links through the user's normal WeChat/WeChat article browsing session.
-2. Use a locally installed, user-approved debugging/export mechanism to save a HAR that includes response bodies. Do not install a root certificate or proxy tool automatically; ask the user to perform any local trust/security change themselves.
-3. Keep the HAR in a local ignored directory such as `captures/`. Do not upload or attach it to issues/PRs.
-4. Confirm that it contains `/mp/getappmsgext` entries with `appmsgstat.read_num`. If not present, mark the count unavailable. Do not call that endpoint directly or replay captured requests.
+### 4. UIA implementation contract
 
-An anonymous Edge HAR that merely contains `/mp/getappmsgext` is **not** a successful read-count capture. Current anonymous desktop responses omit `appmsgstat` entirely.
+The local Windows helper should:
 
-### 5. Merge locally captured counts
+- Attach only to the explicitly selected Weixin in-app article-browser window (HWND); verify PID/process name and window title before reading.
+- Enumerate only the article content subtree. Never dump all descendant text from the WeChat process or main window.
+- Parse visible strings such as `阅读 4`, `阅读 65`, `阅读 1,234`, and `阅读 10万+`. Store numeric values exactly; store `10万+` as a censored display value, not an exact integer.
+- Extract title from the visible article heading and require exact match against a unique pending target title. Duplicate or missing title => unmatched.
+- Wait until title/counter are stable in at least two polls.
+- Avoid taking screenshots or persisting full UI trees unless required for debugging; any debug output must be restricted to selected article-pane controls and redacted.
+- Leave the browser window visible and restore/focus only the user-selected article-browser window. Do not touch the WeChat main/chat window.
+- Provide a dry-run/read-current-page mode before batch navigation.
+- Never send UI text, screenshots, process memory, credentials, or browser state to external services.
 
-```bash
-python .agents/skills/collect-fire/scripts/wechat_title_views_collector.py merge-har \
-  --csv data/articles.csv --har captures/local_capture.har \
-  --out data/articles_with_views.csv
+### 5. HAR is diagnostic only
+
+The `merge-har` command remains for parsing an already locally captured HAR if the user explicitly has one. Anonymous Edge captures tested on 6 public article opens contained `/mp/getappmsgext` but no `appmsgstat.read_num`. Do not use fixture success as evidence of live read-count access. Do not directly call or replay private endpoints.
+
+### 6. Data quality
+
+- Dedupe article rows and preserve one row per distinct article.
+- Read-count rows must include `captured_at`, `view_source`, and `view_status`.
+- Compare articles at similar age where possible; retain `publish_time` and capture timestamp so article age can be calculated.
+- Keep unavailable counts blank, not zero.
+- A page-visible count is an actual observation at capture time, not a permanent count. Re-captures are separate time-series observations, not overwrites.
+- Report candidate accounts, discovered articles, unique titles, UIA matched counts, ambiguous/unmatched titles, blocked sources, and output paths.
+
+## Output
+
+Primary modeling pair: `title,views`.
+
+Recommended CSV fields:
+`account,title,views,views_display,publish_time,article_url,source,view_source,view_status,captured_at,match_status`.
+
+Keep title and views central. The other fields support identity, provenance, censoring, and time normalization.
+
+## Acceptance
+
+Run the existing offline suite:
+
+```powershell
+py -m unittest discover -s tests -v
 ```
 
-The parser extracts only `read_num` and the capture timestamp, matching with `(__biz, mid, idx)`. It does not print or persist HAR request headers, cookies, tokens, or POST payloads.
+Then verify live:
+- Sogou title discovery in a normal browser session (stop on challenge);
+- public album scrolling;
+- UIA read-count capture for at least 5 public articles in the Weixin in-app browser;
+- exact title matching and stable counter reads;
+- no main-window/chat content read;
+- no HAR, cookies, tokens, or browser-profile data uploaded or committed.
 
-### 6. Quality checks
-
-- Check duplicate article URLs and empty titles.
-- Keep `views` numeric only when a numeric `read_num` was present in the captured response.
-- Keep unavailable values blank; never convert `10万+` to `100000` or any other guessed value.
-- Keep source and capture timestamps so later re-captures can be distinguished.
-- Do not combine counts captured at different article ages without retaining `captured_at`.
-- Report: candidate accounts, article rows, matched read counts, unmatched rows, challenge/blocked sources, and CSV path.
-
-## Output schema
-
-`account,title,views,publish_time,article_url,source,view_status,captured_at,digest`
-
-The modeling pair is `title` + `views`. The remaining columns are required provenance/matching metadata and should not be mistaken for additional model targets.
-
-## Local acceptance
-
-Run:
-
-```bash
-python -m unittest discover -s tests -v
-```
-
-Then perform a conservative live discovery smoke test (one query, one page). If public search is blocked, record the exact blocker and stop. Real `read_num` acceptance requires a user-operated local capture; fixture tests do not prove that WeChat will supply a read-count response in the current client/version.
-
-See `.agents/tasks/local-agent-acceptance.md` for the required local-agent run and reporting format.
+A UIA fixture test is not live evidence. Record actual matched count and failures in GitHub Issue #2.

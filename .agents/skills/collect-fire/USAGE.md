@@ -6,7 +6,7 @@
 py -m pip install -r requirements.txt
 ```
 
-Playwright drives the **already installed system Edge** (`channel="msedge"`); no browser download is needed. Use `--headed` to watch the browser, and `--profile-dir` only for a user-controlled persistent profile.
+The search/album collector uses Playwright and the installed system Edge. It does not download a browser.
 
 ## Discover public article titles and URLs
 
@@ -18,31 +18,34 @@ py .agents/skills/collect-fire/scripts/wechat_title_views_collector.py search `
 
 - `--whitelist data/accounts.csv` is the default peer-account filter.
 - `--all` disables the whitelist for a deliberate discovery pass.
-- `--account "公众号名称"` keeps one exact account.
-- `--state data/collect_state.json` records completed queries and seen keys, so a re-run resumes and dedupes.
-- `--pages` is the number of result scroll rounds to attempt. Sogou currently exposes one result batch per query.
+- `--account "公众号名称"` filters one account.
+- `--state data/collect_state.json` enables resume/dedupe.
+- A CAPTCHA/login gate returns `BLOCKED`; stop without retries or bypass attempts.
 
-If Sogou returns a login gate or CAPTCHA, the command prints `BLOCKED` and exits with code 2. Stop there; do not retry with a different identity, proxy, or browser mode to evade the challenge.
-
-## Collect a public album
-
-Public album pages (`mp.weixin.qq.com/mp/appmsgalbum`) list articles continuously and load more on scroll:
+## Collect public album articles
 
 ```powershell
 py .agents/skills/collect-fire/scripts/wechat_title_views_collector.py album `
-  --url "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=...&action=getalbum&album_id=..." `
-  --max-scrolls 40 --out data/album_articles.csv
+  --url "<public album URL>" --max-scrolls 40 --out data/album_articles.csv
 ```
 
-The collector scrolls until the count is stable and writes `account,title,views,publish_time,article_url,source,view_status,captured_at,digest`. Album dates are `MM/DD`; the year is inferred and the raw value is retained in `digest`.
+The collector scrolls until the item count stabilizes. Previously verified results: DFT茶水间 108/108 and 芯的未来 10/10.
 
-The account history page (`mp/profile_ext`) requires the WeChat client and is not collected.
+## Read visible counters from Weixin in-app browser
 
-## Extract read counts from a local HAR
+The live-tested method is Windows UI Automation against the **Weixin embedded article-browser window**, not anonymous Edge HAR.
 
-Only open the public article in the user's normal WeChat/WeChat article session. Export a local HAR with response bodies through a currently approved debugging tool already available on the machine. Do not install a root CA/proxy automatically and do not replay network requests.
+Current manual proof:
+- Article A: visible UI text `阅读 4`.
+- Article B: visible UI text `阅读 65`, `赞 1`.
 
-Keep the HAR under `captures/` (ignored by Git), then run:
+The next local helper should attach only to the selected article-browser window, inspect only its article content pane, extract the visible title and `阅读 N`, wait for stable values, then match the title to a unique article row. It must not inspect the WeChat main window or chats. If the URL is not exposed, use the pending article URL only as provenance after exact visible-title confirmation.
+
+No UIA helper is marked shipped until it has been tested against at least five real articles in the current Weixin client.
+
+## HAR diagnostic command
+
+The existing HAR parser can still be used when a local HAR already exists:
 
 ```powershell
 py .agents/skills/collect-fire/scripts/wechat_title_views_collector.py merge-har `
@@ -50,17 +53,12 @@ py .agents/skills/collect-fire/scripts/wechat_title_views_collector.py merge-har
   --out data/articles_with_views.csv
 ```
 
-The parser reads `/mp/getappmsgext` response JSON and extracts only `appmsgstat.read_num`. It matches an article using `__biz`, `mid`, and `idx`. HAR files may contain session credentials: never upload, share, print, or commit them.
+This is diagnostic only. Anonymous Edge HARs tested on public pages contained `getappmsgext` but did not expose `appmsgstat.read_num`. Do not directly call/replay private endpoints or install proxy/root certificates.
 
-An anonymous desktop HAR with a `getappmsgext` request but no `appmsgstat` is not a successful read-count capture.
+## Data fields
 
-## Output
+The primary model inputs are `title` and `views`. Keep `account`, `publish_time`, `article_url`, `view_source`, `view_status`, `captured_at`, and `match_status` for matching and quality control.
 
-CSV fields: `account,title,views,publish_time,article_url,source,view_status,captured_at,digest`.
-
-- `title`: article title.
-- `views`: numeric count only when present in the captured response; otherwise blank.
-- `view_status`: `not_collected` or `captured_getappmsgext`.
-- `captured_at`: timestamp of the statistics response.
-
-The command stops when Sogou returns a CAPTCHA/anti-bot challenge. It does not bypass challenges, login walls, rate limits, or other access controls.
+- Exact numeric `阅读 N` becomes numeric `views`.
+- `阅读 10万+` is a censored display value; never convert it to exact 100000.
+- Missing/ambiguous title or counter remains blank/unmatched.
