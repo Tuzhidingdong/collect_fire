@@ -2,63 +2,82 @@
 
 ## Install
 
-```powershell
+~~~~powershell
 py -m pip install -r requirements.txt
-```
+~~~~
 
-The search/album collector uses Playwright and the installed system Edge. It does not download a browser.
+The Playwright discovery route uses the installed system Edge; it does not download another browser. The Windows-only UI Automation dependency is installed through the platform marker.
 
-## Discover public article titles and URLs
+## Primary path: collect account profile cards
 
-```powershell
-py .agents/skills/collect-fire/scripts/wechat_title_views_collector.py search `
-  --query "材料科学" --query "电化学" --query "电池" `
-  --pages 1 --out data/articles.csv
-```
+The verified batch metric-collection route is profile-collect. It searches the account, opens the Official Account profile, selects 文章, and scrolls the visible article cards. You do not need to open every article manually.
 
-- `--whitelist data/accounts.csv` is the default peer-account filter.
-- `--all` disables the whitelist for a deliberate discovery pass.
-- `--account "公众号名称"` filters one account.
-- `--state data/collect_state.json` enables resume/dedupe.
-- A CAPTCHA/login gate returns `BLOCKED`; stop without retries or bypass attempts.
+First list windows:
 
-## Collect public album articles
+~~~~powershell
+py .agents/skills/collect-fire/scripts/collectfire_cli.py uia-windows
+~~~~
 
-```powershell
-py .agents/skills/collect-fire/scripts/wechat_title_views_collector.py album `
-  --url "<public album URL>" --max-scrolls 40 --out data/album_articles.csv
-```
+Use the HWND on the row whose process is WeChatAppEx.exe (the embedded browser). Never pass the Weixin.exe main/chat window HWND.
 
-The collector scrolls until the item count stabilizes. Previously verified results: DFT茶水间 108/108 and 芯的未来 10/10.
+Then collect:
 
-## Read visible counters from Weixin in-app browser
+~~~~powershell
+py .agents/skills/collect-fire/scripts/collectfire_cli.py profile-collect --hwnd <HWND> --account "成核生长" --max-scrolls 6
+~~~~
 
-The live-tested method is Windows UI Automation against the **Weixin embedded article-browser window**, not anonymous Edge HAR.
+For another account or an explicit database path:
 
-Current manual proof:
-- Article A: visible UI text `阅读 4`.
-- Article B: visible UI text `阅读 65`, `赞 1`.
+~~~~powershell
+py .agents/skills/collect-fire/scripts/collectfire_cli.py profile-collect --hwnd <HWND> --account "芯的未来" --max-scrolls 6 --db data/collectfire.sqlite3
+~~~~
 
-The next local helper should attach only to the selected article-browser window, inspect only its article content pane, extract the visible title and `阅读 N`, wait for stable values, then match the title to a unique article row. It must not inspect the WeChat main window or chats. If the URL is not exposed, use the pending article URL only as provenance after exact visible-title confirmation.
+Use --no-save for a run that should not write to SQLite. The command reports collected card count, numeric/censored views, detected UI variant, and save errors. Other visible metrics (赞、在看、分享/转发、收藏) are stored when present. Missing metrics remain not_visible with NULL values.
 
-No UIA helper is marked shipped until it has been tested against at least five real articles in the current Weixin client.
+The currently verified profile layouts include 成核生长 and 芯的未来 on Weixin 4.x / Windows. Other account layouts are best-effort and may yield no recognized cards.
 
-## HAR diagnostic command
+## Supplement one article: uia-read
 
-The existing HAR parser can still be used when a local HAR already exists:
+Use uia-read only for one already-open public article when you need to supplement or verify its visible counters:
 
-```powershell
-py .agents/skills/collect-fire/scripts/wechat_title_views_collector.py merge-har `
-  --csv data/articles.csv --har captures/local_capture.har `
-  --out data/articles_with_views.csv
-```
+~~~~powershell
+py .agents/skills/collect-fire/scripts/collectfire_cli.py uia-read --hwnd <HWND> --title "exact article title"
+~~~~
 
-This is diagnostic only. Anonymous Edge HARs tested on public pages contained `getappmsgext` but did not expose `appmsgstat.read_num`. Do not directly call/replay private endpoints or install proxy/root certificates.
+It requires an exact unique title match and stable visible values. It is not the batch collection path.
 
-## Data fields
+## HAR: diagnostic only
 
-The primary model inputs are `title` and `views`. Keep `account`, `publish_time`, `article_url`, `view_source`, `view_status`, `captured_at`, and `match_status` for matching and quality control.
+~~~~powershell
+py .agents/skills/collect-fire/scripts/wechat_title_views_collector.py merge-har --csv data/articles.csv --har captures/local_capture.har --out data/articles_with_views.csv
+~~~~
 
-- Exact numeric `阅读 N` becomes numeric `views`.
-- `阅读 10万+` is a censored display value; never convert it to exact 100000.
-- Missing/ambiguous title or counter remains blank/unmatched.
+This only parses a HAR file already captured locally. It is not a live collection route. Do not call or replay private endpoints.
+
+## Optional title discovery and public albums
+
+~~~~powershell
+py .agents/skills/collect-fire/scripts/wechat_title_views_collector.py search --query "材料科学" --query "电化学" --query "电池" --pages 1 --out data/articles.csv
+~~~~
+
+~~~~powershell
+py .agents/skills/collect-fire/scripts/wechat_title_views_collector.py album --url "<public album URL>" --max-scrolls 40 --out data/album_articles.csv
+~~~~
+
+- The peer whitelist data/accounts.csv is enabled by default.
+- Use --all only for a deliberate account-discovery pass.
+- A CAPTCHA, login gate, or anti-bot restriction means stop. Do not retry to evade it.
+
+## Known boundaries
+
+- Read only the WeChat embedded browser window (WeChatAppEx.exe) selected by HWND.
+- Do not inspect chats, the Weixin.exe main/chat window, contacts, moments, or unrelated windows.
+- Do not bypass CAPTCHA, login gates, or other access controls. The user handles normal login/security prompts; stop when a challenge appears.
+- Do not infer counters that are not visible. 10万+ is censored, and missing values are NULL rather than zero.
+- Each collection is a timestamped observation; later captures append history instead of replacing earlier metric rows.
+
+## Tests
+
+~~~~powershell
+py -m unittest discover -s tests -v
+~~~~
