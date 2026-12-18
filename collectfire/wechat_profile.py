@@ -298,6 +298,20 @@ def _matching_avatar_ancestors(avatar, window, account: str) -> bool:
     return False
 
 
+def _is_descendant(control, ancestor) -> bool:
+    parent = control
+    for _ in range(8):
+        try:
+            parent = parent.GetParentControl()
+        except Exception:
+            return False
+        if parent is None:
+            return False
+        if parent is ancestor or parent == ancestor:
+            return True
+    return False
+
+
 def focus_search(hwnd: int) -> bool:
     """Focus the in-app browser's search control, never another WeChat window."""
     auto = _require_uia()
@@ -374,21 +388,6 @@ def open_account_profile(hwnd: int, account: str, *, timeout_s: float = 15.0) ->
             if _control_matches_account(control, target)
         ]
 
-        if len(exact_headers) > 1:
-            return "account_mismatch"
-        if len(exact_headers) == 1:
-            header = exact_headers[0]
-            avatars = [
-                child for child in _walk_controls(header)
-                if _safe_attr(child, "ClassName") == "account-header-icon"
-                and not _is_offscreen(child)
-            ]
-            if len(avatars) > 1:
-                return "account_mismatch"
-            (avatars[0] if avatars else header).Click()
-            time.sleep(3.0)
-            return "opened"
-
         # Some layouts expose only the avatar. It is clickable only when its own
         # accessible title or a nearby ancestor title exactly matches the account.
         avatars = [
@@ -401,6 +400,28 @@ def open_account_profile(hwnd: int, account: str, *, timeout_s: float = 15.0) ->
             if _control_matches_account(avatar, target)
             or _matching_avatar_ancestors(avatar, window, target)
         ]
+
+        if len(exact_headers) > 1:
+            return "account_mismatch"
+        if len(exact_headers) == 1:
+            header = exact_headers[0]
+            external_matches = [
+                avatar for avatar in exact_avatars
+                if not _is_descendant(avatar, header)
+            ]
+            if external_matches:
+                return "account_mismatch"
+            header_avatars = [
+                avatar for avatar in exact_avatars
+                if _is_descendant(avatar, header)
+            ]
+            if len(header_avatars) > 1:
+                return "account_mismatch"
+            # Use the validated avatar when present, otherwise the validated header.
+            (header_avatars[0] if header_avatars else header).Click()
+            time.sleep(3.0)
+            return "opened"
+
         if len(exact_avatars) > 1:
             return "account_mismatch"
         if len(exact_avatars) == 1:
