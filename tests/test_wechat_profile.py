@@ -562,9 +562,34 @@ class BrowserTabCleanupTests(unittest.TestCase):
         self.assertIn(baseline_two, root._children)
         self.assertIn(dropdown, root._children)
 
-    def test_cleanup_never_closes_the_last_tab(self):
+    def test_cleanup_preserves_the_single_initial_tab(self):
         root = _FakeControl()
-        zero_tab = _FakeControl(
+        tabs = {}
+        closed = []
+
+        def make_tab(number, left):
+            def remove_tab():
+                closed.append(number)
+                root._children.remove(tabs[number])
+
+            close_button = _FakeControl(
+                name="关闭",
+                class_name="ImageButton",
+                control_type="ButtonControl",
+                invoke_pattern=_FakeInvokePattern(remove_tab),
+            )
+            tab = _FakeControl(
+                name=f"Tab {number}",
+                class_name="Tab",
+                control_type="PaneControl",
+                children=[close_button],
+                rect=_FakeRect(left, 0, left + 140, 36),
+            )
+            tabs[number] = tab
+            return tab
+
+        original = make_tab(1, 10)
+        dropdown_zero_tab = _FakeControl(
             name="hidden",
             class_name="Tab",
             control_type="PaneControl",
@@ -573,21 +598,30 @@ class BrowserTabCleanupTests(unittest.TestCase):
         dropdown = _FakeControl(
             class_name="DropDownTabRowView",
             control_type="PaneControl",
-            children=[zero_tab],
+            children=[dropdown_zero_tab],
             rect=_FakeRect(0, 0, 0, 0),
         )
-        root._children = [dropdown]
+        root._children = [original, dropdown]
+        original._parent = root
         dropdown._parent = root
-        zero_tab._parent = dropdown
 
         with patch("collectfire.wechat_profile._article_window", return_value=root):
-            self.assertEqual(snapshot_browser_tab_count(100), 1)
-            cleanup = _close_extra_browser_tabs(100, 0, background=True)
+            baseline = snapshot_browser_tab_count(100)
+            self.assertEqual(baseline, 1)
 
+            extra = make_tab(2, 200)
+            root._children.insert(1, extra)
+            extra._parent = root
+
+            cleanup = _close_extra_browser_tabs(100, baseline, background=True)
+
+        self.assertEqual(closed, [2])
         self.assertEqual(cleanup["baseline_tabs"], 1)
-        self.assertEqual(cleanup["closed_tabs"], 0)
+        self.assertEqual(cleanup["closed_tabs"], 1)
         self.assertEqual(cleanup["remaining_tabs"], 1)
         self.assertEqual(cleanup["errors"], [])
+        self.assertIn(original, root._children)
+
 
 
 class ProfileCliOptionTests(unittest.TestCase):
