@@ -1003,6 +1003,8 @@ def _article_cards(hwnd: int) -> list[tuple[str, str]]:
             if depth >= 2:
                 continue
             nested = children_for(current)
+            # Reuse this exact child list when the main traversal reaches current.
+            prefetched_children[id(current)] = nested
             for child in nested:
                 if _safe_attr(child, "ControlTypeName") in {"GroupControl", "TextControl"}:
                     pending.append((child, depth + 1))
