@@ -745,35 +745,68 @@ def _search_editor(window):
     return editor or location
 
 
+def _is_search_editor_focused(control) -> bool:
+    return bool(
+        control is not None
+        and (
+            _safe_attr(control, "ClassName") == "OmniboxViewViews"
+            or _safe_attr(control, "ControlTypeName") == "EditControl"
+        )
+    )
+
+
 def focus_search(hwnd: int, *, background: bool = False) -> bool:
-    """Locate the embedded browser search editor; foreground interaction is the default."""
+    """Expand and focus the embedded browser search field."""
     window = _article_window(hwnd)
-    editor = _search_editor(window)
-    if editor is None:
-        return False
     if background:
+        editor = _search_editor(window)
+        if editor is None:
+            return False
         try:
             editor.GetValuePattern()
             return True
         except Exception:
             return _activate_control(editor, background=True)
 
+    # In foreground mode OmniboxViewViews may be collapsed (0x0), so always
+    # activate the stable LocationBarView magnifier rather than its editor child.
+    location = _find(
+        window, lambda control: _safe_attr(control, "ClassName") == "LocationBarView"
+    )
+    if location is None:
+        return False
+
     auto = _require_uia()
     window.SetActive()
     time.sleep(0.4)
-    rect = _safe_attr(editor, "BoundingRectangle", None)
+    rect = _safe_attr(location, "BoundingRectangle", None)
     if rect is None:
         return False
-    auto.Click(rect.left + 10, rect.top + 15)
-    time.sleep(0.8)
-    focused = auto.GetFocusedControl()
-    return bool(
-        focused is not None
-        and (
-            _safe_attr(focused, "ClassName") == "OmniboxViewViews"
-            or _safe_attr(focused, "ControlTypeName") == "EditControl"
-        )
-    )
+    click_x, click_y = rect.left + 10, rect.top + 15
+    auto.Click(click_x, click_y)
+    time.sleep(0.5)
+    try:
+        focused = auto.GetFocusedControl()
+    except Exception:
+        focused = None
+    if _is_search_editor_focused(focused):
+        return True
+
+    # Some Chromium layouts need a click in the window's top chrome to restore
+    # the collapsed input row before the LocationBarView magnifier is clickable.
+    try:
+        window_rect = window.BoundingRectangle
+        auto.Click(window_rect.left + 50, window_rect.top + 15)
+    except Exception:
+        pass
+    time.sleep(0.1)
+    auto.Click(click_x, click_y)
+    time.sleep(0.5)
+    try:
+        focused = auto.GetFocusedControl()
+    except Exception:
+        focused = None
+    return _is_search_editor_focused(focused)
 
 
 def submit_account_search(
@@ -783,11 +816,11 @@ def submit_account_search(
     background: bool = False,
 ) -> bool:
     window = _article_window(hwnd)
-    editor = _search_editor(window)
-    if editor is None:
-        return False
 
     if background:
+        editor = _search_editor(window)
+        if editor is None:
+            return False
         try:
             editor.GetValuePattern().SetValue(account)
         except Exception as exc:
@@ -804,6 +837,9 @@ def submit_account_search(
         time.sleep(3.5)
         return True
 
+    # Do not inspect _search_editor() before focus_search(): in collapsed
+    # layouts the OmniboxViewViews child does not exist until LocationBarView
+    # has been activated.
     if not focus_search(hwnd, background=False):
         return False
     auto = _require_uia()
@@ -931,64 +967,91 @@ def _publish_time_label(control, *, max_depth: int = 2) -> str:
     return ""
 
 
-def _card_publish_time_hint(card) -> str:
-    """Associate a card with a date GroupControl/TextControl on either side of it."""
-    try:
-        parent = card.GetParentControl()
-    except Exception:
-        parent = None
-    if parent is None:
-        return ""
-
-    # The parent may expose a date directly; do not descend into the card itself.
-    parent_label = _publish_time_label(parent, max_depth=0)
-    if parent_label:
-        return parent_label
-
-    try:
-        siblings = list(parent.GetChildren())
-    except Exception:
-        return ""
-    card_index = next(
-        (index for index, sibling in enumerate(siblings) if sibling is card or sibling == card),
-        None,
-    )
-    if card_index is None:
-        return ""
-
-    # Inspect the closest siblings on both sides. Explicit publish_time groups
-    # take precedence over other nearby groups/text labels.
-    candidate_indices = list(range(card_index - 1, -1, -1))
-    candidate_indices.extend(range(card_index + 1, len(siblings)))
-    candidate_indices = [
-        index for index in candidate_indices
-        if _safe_attr(siblings[index], "ControlTypeName") in {"GroupControl", "TextControl"}
-    ]
-    def sibling_priority(index: int) -> tuple[int, int]:
-        class_name = str(_safe_attr(siblings[index], "ClassName", "")).casefold()
-        return (0 if "publish_time" in class_name else 1, abs(index - card_index))
-
-    candidate_indices.sort(key=sibling_priority)
-
-    for index in candidate_indices:
-        label = _publish_time_label(siblings[index], max_depth=2)
-        if label:
-            return label
-    return ""
-
-
 def _article_cards(hwnd: int) -> list[tuple[str, str]]:
-    """Return card names together with dates exposed by their UIA sibling/container."""
+    """Collect article cards and associate dates through a top-down UIA walk."""
     window = _article_window(hwnd)
     cards: list[tuple[str, str]] = []
-    for child in _walk_controls(window, max_depth=26):
+    prefetched_children: dict[int, list] = {}
+
+    def children_for(node):
+        cached = prefetched_children.pop(id(node), None)
+        if cached is not None:
+            return cached
         try:
-            if is_article_card(
-                child.ControlTypeName, child.ClassName or "", child.Name or ""
-            ):
-                cards.append((child.Name, _card_publish_time_hint(child)))
+            return list(node.GetChildren())
         except Exception:
-            pass
+            return []
+
+    def matching_date_label(control) -> str:
+        if _safe_attr(control, "ControlTypeName") != "TextControl":
+            return ""
+        for label in _control_labels(control):
+            value = str(label).strip()
+            if value == "今天" or _PUBLISH_TIME_RE.search(value):
+                return value
+        return ""
+
+    def publish_time_group_label(group) -> str:
+        """Read a publish_time group while caching every fetched child list."""
+        pending = [(group, 0)]
+        while pending:
+            current, depth = pending.pop(0)
+            for label in _control_labels(current):
+                value = str(label).strip()
+                if value == "今天" or _PUBLISH_TIME_RE.search(value):
+                    return value
+            if depth >= 2:
+                continue
+            nested = children_for(current)
+            for child in nested:
+                if _safe_attr(child, "ControlTypeName") in {"GroupControl", "TextControl"}:
+                    pending.append((child, depth + 1))
+        return ""
+
+    def date_label_for_sibling(sibling) -> str:
+        control_type = _safe_attr(sibling, "ControlTypeName")
+        if control_type == "TextControl":
+            return matching_date_label(sibling)
+        class_name = str(_safe_attr(sibling, "ClassName", "")).casefold()
+        if control_type == "GroupControl" and "publish_time" in class_name:
+            return publish_time_group_label(sibling)
+        return ""
+
+    def walk(node, depth: int, inherited_date: str = "") -> None:
+        if depth > 26:
+            return
+
+        # Fetch once for this node. Date-group inspection may prefetch one of
+        # these children's own lists; children_for() reuses those exact objects.
+        children = children_for(node)
+        date_siblings = [
+            (index, date_label)
+            for index, child in enumerate(children)
+            if (date_label := date_label_for_sibling(child))
+        ]
+
+        for index, child in enumerate(children):
+            nearest_date = min(
+                (
+                    (abs(date_index - index), date_index, label)
+                    for date_index, label in date_siblings
+                    if date_index != index
+                ),
+                default=None,
+            )
+            child_date = nearest_date[2] if nearest_date is not None else inherited_date
+
+            if is_article_card(
+                _safe_attr(child, "ControlTypeName", ""),
+                _safe_attr(child, "ClassName", "") or "",
+                _safe_attr(child, "Name", "") or "",
+            ):
+                cards.append((_safe_attr(child, "Name", "") or "", child_date))
+                continue
+
+            walk(child, depth + 1, child_date)
+
+    walk(window, 0)
     return cards
 
 
