@@ -339,6 +339,29 @@ class AccountIdentityAndBackgroundTests(unittest.TestCase):
         self.assertEqual(result.status, "failed")
         self.assertEqual(result.save_error, "background_action_unsupported")
 
+    def test_snapshot_failure_skips_potentially_unsafe_window_cleanup(self):
+        with (
+            patch(
+                "collectfire.wechat_profile.snapshot_wechatappex_hwnds",
+                side_effect=RuntimeError("window enumeration unavailable"),
+            ),
+            patch("collectfire.wechat_profile._article_window", return_value=_FakeControl()),
+            patch("collectfire.wechat_profile.detect_profile_safety_prompt", return_value=""),
+            patch(
+                "collectfire.wechat_profile.submit_account_search",
+                side_effect=BackgroundActionUnsupported(),
+            ),
+            patch("collectfire.wechat_profile._close_new_wechatappex_windows") as cleanup,
+            patch("collectfire.wechat_profile.utc_now_iso", return_value="2026-12-18T12:00:00+00:00"),
+        ):
+            result = collect_account_profile(100, "Example Account", background=True)
+
+        cleanup.assert_not_called()
+        self.assertIn(
+            "initial_window_snapshot_unavailable_cleanup_skipped",
+            result.ui_variant["window_cleanup"]["errors"][0]["error"],
+        )
+
     def test_profile_batch_circuit_breaker_trips_at_three_failures(self):
         self.assertFalse(profile_failure_limit_reached(0))
         self.assertFalse(profile_failure_limit_reached(2))
