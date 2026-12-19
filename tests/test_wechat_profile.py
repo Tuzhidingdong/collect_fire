@@ -241,6 +241,27 @@ class _FakeControl:
         self.clicked = True
 
 
+def _fresh_control_clone(control):
+    rect = control.BoundingRectangle
+    return _FreshChildrenControl(
+        name=control.Name,
+        class_name=control.ClassName,
+        control_type=control.ControlTypeName,
+        children=control._children,
+        rect=_FakeRect(rect.left, rect.top, rect.right, rect.bottom),
+    )
+
+
+class _FreshChildrenControl(_FakeControl):
+    """Mock UIA node whose GetChildren() returns new, identity-unequal objects."""
+
+    def GetChildren(self):
+        return [_fresh_control_clone(child) for child in self._children]
+
+    def GetParentControl(self):
+        raise AssertionError("article traversal must not consult parent controls")
+
+
 class PublishDateAssociationTests(unittest.TestCase):
     def test_today_parses_to_injected_local_date(self):
         now = datetime(2026, 12, 18, 9, 30)
@@ -304,6 +325,69 @@ class PublishDateAssociationTests(unittest.TestCase):
 
         self.assertEqual(cards, [("Article B 阅读 18", "今天")])
 
+    def test_fresh_uia_children_associate_publish_time_group_with_card_sibling(self):
+        card = _FreshChildrenControl(
+            name="Article Fresh 阅读 25",
+            class_name="js_article_card",
+            control_type="ButtonControl",
+        )
+        date_text = _FreshChildrenControl(
+            name="12月11日",
+            control_type="TextControl",
+        )
+        publish_time = _FreshChildrenControl(
+            class_name="publish_time",
+            control_type="GroupControl",
+            children=[date_text],
+        )
+        window = _FreshChildrenControl(
+            name="browser",
+            children=[publish_time, card],
+        )
+
+        first_children = window.GetChildren()
+        second_children = window.GetChildren()
+        self.assertIsNot(first_children[0], second_children[0])
+        self.assertNotEqual(first_children[0], second_children[0])
+
+        with patch("collectfire.wechat_profile._article_window", return_value=window):
+            cards = _article_cards(100)
+
+        self.assertEqual(cards, [("Article Fresh 阅读 25", "12月11日")])
+
+    def test_fresh_uia_children_inherit_list_item_date_through_wrapper(self):
+        card = _FreshChildrenControl(
+            name="Article Nested 阅读 18",
+            class_name="js_article_card",
+            control_type="ButtonControl",
+        )
+        wrapper = _FreshChildrenControl(
+            class_name="article-card-wrapper",
+            control_type="GroupControl",
+            children=[card],
+        )
+        date_text = _FreshChildrenControl(
+            name="12月11日",
+            control_type="TextControl",
+        )
+        publish_time = _FreshChildrenControl(
+            class_name="publish_time",
+            control_type="GroupControl",
+            children=[date_text],
+        )
+        list_item = _FreshChildrenControl(
+            class_name="list_item",
+            control_type="GroupControl",
+            children=[publish_time, wrapper],
+        )
+        window = _FreshChildrenControl(name="browser", children=[list_item])
+
+        with patch("collectfire.wechat_profile._article_window", return_value=window):
+            cards = _article_cards(100)
+
+        self.assertEqual(cards, [("Article Nested 阅读 18", "12月11日")])
+
+
     def test_today_publish_date_and_elapsed_hours_are_persisted(self):
         card = parse_article_card(
             "Article Today 阅读 17",
@@ -330,6 +414,115 @@ class PublishDateAssociationTests(unittest.TestCase):
 
         self.assertEqual(publish_time, "2026-12-18")
         self.assertEqual(elapsed, 12.0)
+
+
+class SearchFocusRegressionTests(unittest.TestCase):
+    def test_foreground_focus_uses_location_bar_and_retries_after_document_focus(self):
+        collapsed_omnibox = _FakeControl(
+            class_name="OmniboxViewViews",
+            control_type="PaneControl",
+            rect=_FakeRect(0, 0, 0, 0),
+        )
+        location = _FakeControl(
+            class_name="LocationBarView",
+            control_type="PaneControl",
+            children=[collapsed_omnibox],
+            rect=_FakeRect(120, 30, 420, 60),
+        )
+        window = _FakeControl(
+            name="browser",
+            children=[location],
+            rect=_FakeRect(100, 10, 900, 700),
+        )
+        window.activated = False
+        window.SetActive = lambda: setattr(window, "activated", True)
+
+        document = _FakeControl(
+            class_name="DocumentControl",
+            control_type="DocumentControl",
+        )
+        editor = _FakeControl(
+            class_name="OmniboxViewViews",
+            control_type="EditControl",
+        )
+
+        class FakeAuto:
+            def __init__(self):
+                self.clicks = []
+                self.focused = iter([document, editor])
+
+            def Click(self, x, y):
+                self.clicks.append((x, y))
+
+            def GetFocusedControl(self):
+                return next(self.focused)
+
+        auto = FakeAuto()
+        with (
+            patch("collectfire.wechat_profile._article_window", return_value=window),
+            patch("collectfire.wechat_profile._require_uia", return_value=auto),
+            patch("collectfire.wechat_profile.time.sleep"),
+        ):
+            result = focus_search(100, background=False)
+
+        self.assertTrue(result)
+        self.assertTrue(window.activated)
+        location_point = (
+            location.BoundingRectangle.left + 10,
+            location.BoundingRectangle.top + 15,
+        )
+        self.assertEqual(auto.clicks.count(location_point), 2)
+        omnibox_point = (
+            collapsed_omnibox.BoundingRectangle.left + 10,
+            collapsed_omnibox.BoundingRectangle.top + 15,
+        )
+        self.assertNotIn(omnibox_point, auto.clicks)
+        self.assertIn((window.BoundingRectangle.left + 50,
+                       window.BoundingRectangle.top + 15), auto.clicks)
+
+    def test_foreground_submit_does_not_precheck_collapsed_search_editor(self):
+        class FakeValuePattern:
+            def __init__(self):
+                self.value = None
+
+            def SetValue(self, value):
+                self.value = value
+
+        class FocusedEditor:
+            def __init__(self):
+                self.pattern = FakeValuePattern()
+
+            def GetValuePattern(self):
+                return self.pattern
+
+        class FakeAuto:
+            def __init__(self):
+                self.focused = FocusedEditor()
+                self.keys = []
+
+            def GetFocusedControl(self):
+                return self.focused
+
+            def SendKeys(self, keys):
+                self.keys.append(keys)
+
+        auto = FakeAuto()
+        window = _FakeControl(name="browser")
+        with (
+            patch("collectfire.wechat_profile._article_window", return_value=window),
+            patch(
+                "collectfire.wechat_profile._search_editor", return_value=None
+            ) as search_editor,
+            patch("collectfire.wechat_profile.focus_search", return_value=True),
+            patch("collectfire.wechat_profile._require_uia", return_value=auto),
+            patch("collectfire.wechat_profile.time.sleep"),
+        ):
+            result = submit_account_search(100, "Example Account", background=False)
+
+        self.assertTrue(result)
+        search_editor.assert_not_called()
+        self.assertEqual(auto.focused.pattern.value, "Example Account")
+        self.assertEqual(auto.keys, ["{Enter}"])
 
 
 class AccountIdentityAndBackgroundTests(unittest.TestCase):
