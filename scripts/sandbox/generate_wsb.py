@@ -35,7 +35,7 @@ def build_wsb_config(repository_root: Path, memory_mb: int = DEFAULT_MEMORY_MB) 
         raise ValueError(f"repository data directory does not exist: {data_dir}")
 
     configuration = ET.Element("Configuration")
-    ET.SubElement(configuration, "Memory").text = str(memory_mb)
+    ET.SubElement(configuration, "MemoryInMB").text = str(memory_mb)
     ET.SubElement(configuration, "Networking").text = "Enable"
     ET.SubElement(configuration, "AudioInput").text = "Disable"
     ET.SubElement(configuration, "VideoInput").text = "Disable"

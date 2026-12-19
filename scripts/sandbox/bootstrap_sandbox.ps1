@@ -107,6 +107,12 @@ try {
 
     $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
     $wechatCandidates = @(
+        # WeChat 4.x uses the Weixin product name and executable.
+        (Join-Path $env:ProgramFiles 'Tencent\Weixin\Weixin.exe'),
+        (Join-Path $programFilesX86 'Tencent\Weixin\Weixin.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\Tencent\Weixin\Weixin.exe'),
+        (Join-Path $env:APPDATA 'Tencent\Weixin\Weixin.exe'),
+        # Retain compatibility with installations using the older WeChat.exe name.
         (Join-Path $env:ProgramFiles 'Tencent\WeChat\WeChat.exe'),
         (Join-Path $programFilesX86 'Tencent\WeChat\WeChat.exe'),
         (Join-Path $env:LOCALAPPDATA 'Programs\Tencent\WeChat\WeChat.exe'),

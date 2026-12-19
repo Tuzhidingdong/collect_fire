@@ -30,7 +30,7 @@ class SandboxConfigTests(unittest.TestCase):
 
     def test_default_security_and_resource_settings(self):
         config = self._parse_default_config()
-        self.assertEqual(config.findtext("Memory"), "4096")
+        self.assertEqual(config.findtext("MemoryInMB"), "4096")
         self.assertEqual(config.findtext("Networking"), "Enable")
         self.assertEqual(config.findtext("AudioInput"), "Disable")
         self.assertEqual(config.findtext("VideoInput"), "Disable")
@@ -71,7 +71,7 @@ class SandboxConfigTests(unittest.TestCase):
         self.assertEqual(output, self.repo_root / "data" / "sandbox" / "collect_fire.wsb")
         parsed = ET.parse(output).getroot()
         self.assertEqual(parsed.tag, "Configuration")
-        self.assertEqual(parsed.findtext("Memory"), "4096")
+        self.assertEqual(parsed.findtext("MemoryInMB"), "4096")
 
     def test_rejects_unreasonably_small_memory(self):
         with self.assertRaises(ValueError):
