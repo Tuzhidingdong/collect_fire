@@ -417,7 +417,7 @@ class PublishDateAssociationTests(unittest.TestCase):
 
 
 class SearchFocusRegressionTests(unittest.TestCase):
-    def test_foreground_focus_uses_location_bar_and_retries_after_document_focus(self):
+    def test_foreground_focus_retries_magnifier_without_blind_top_bar_click(self):
         collapsed_omnibox = _FakeControl(
             class_name="OmniboxViewViews",
             control_type="PaneControl",
@@ -477,8 +477,110 @@ class SearchFocusRegressionTests(unittest.TestCase):
             collapsed_omnibox.BoundingRectangle.top + 15,
         )
         self.assertNotIn(omnibox_point, auto.clicks)
-        self.assertIn((window.BoundingRectangle.left + 50,
-                       window.BoundingRectangle.top + 15), auto.clicks)
+        self.assertNotIn((window.BoundingRectangle.left + 50,
+                          window.BoundingRectangle.top + 15), auto.clicks)
+
+    def test_expanded_search_editor_is_focused_without_clicking_magnifier(self):
+        editor = _FakeControl(
+            class_name="OmniboxViewViews",
+            control_type="EditControl",
+            rect=_FakeRect(140, 55, 420, 90),
+        )
+        location = _FakeControl(
+            class_name="LocationBarView",
+            children=[editor],
+            rect=_FakeRect(120, 30, 440, 65),
+        )
+        window = _FakeControl(name="browser", children=[location])
+        window.SetActive = lambda: None
+        document = _FakeControl(class_name="DocumentControl")
+
+        class FakeAuto:
+            def __init__(self):
+                self.focused = document
+                self.clicks = []
+
+            def Click(self, x, y):
+                self.clicks.append((x, y))
+
+            def GetFocusedControl(self):
+                return self.focused
+
+        auto = FakeAuto()
+
+        def set_focus():
+            editor.focus_requested = True
+            auto.focused = editor
+
+        editor.SetFocus = set_focus
+        with (
+            patch("collectfire.wechat_profile._article_window", return_value=window),
+            patch("collectfire.wechat_profile._require_uia", return_value=auto),
+            patch("collectfire.wechat_profile.time.sleep"),
+        ):
+            result = focus_search(100, background=False)
+
+        self.assertTrue(result)
+        self.assertTrue(editor.focus_requested)
+        self.assertEqual(auto.clicks, [])
+
+    def test_newly_expanded_editor_is_focused_instead_of_blind_top_bar_click(self):
+        location = _FakeControl(
+            class_name="LocationBarView",
+            rect=_FakeRect(120, 30, 440, 65),
+        )
+        window = _FakeControl(
+            name="browser",
+            children=[location],
+            rect=_FakeRect(100, 10, 900, 700),
+        )
+        window.SetActive = lambda: None
+        document = _FakeControl(class_name="DocumentControl")
+        editor = _FakeControl(
+            class_name="OmniboxViewViews",
+            control_type="EditControl",
+            rect=_FakeRect(140, 55, 420, 90),
+        )
+
+        class FakeAuto:
+            def __init__(self):
+                self.focused = document
+                self.clicks = []
+
+            def Click(self, x, y):
+                self.clicks.append((x, y))
+                if editor not in location._children:
+                    location._children.append(editor)
+                    editor._parent = location
+
+            def GetFocusedControl(self):
+                return self.focused
+
+        auto = FakeAuto()
+
+        def set_focus():
+            editor.focus_requested = True
+            auto.focused = editor
+
+        editor.SetFocus = set_focus
+        location_point = (
+            location.BoundingRectangle.left + 10,
+            location.BoundingRectangle.top + 15,
+        )
+        with (
+            patch("collectfire.wechat_profile._article_window", return_value=window),
+            patch("collectfire.wechat_profile._require_uia", return_value=auto),
+            patch("collectfire.wechat_profile.time.sleep"),
+        ):
+            result = focus_search(100, background=False)
+
+        self.assertTrue(result)
+        self.assertTrue(editor.focus_requested)
+        self.assertEqual(auto.clicks, [location_point])
+        self.assertNotIn(
+            (window.BoundingRectangle.left + 50, window.BoundingRectangle.top + 15),
+            auto.clicks,
+        )
 
     def test_foreground_submit_does_not_precheck_collapsed_search_editor(self):
         class FakeValuePattern:
@@ -929,6 +1031,51 @@ class ProfileCliOptionTests(unittest.TestCase):
         self.assertTrue(args.background)
         self.assertFalse(args.minimize_on_finish)
 
+    def test_three_account_mismatches_do_not_trip_profile_batch_circuit_breaker(self):
+        cli = self.cli
+        printed = []
+
+        class FakeResult:
+            status = "account_mismatch"
+            cards = []
+            save_error = ""
+            finished_at = "2026-12-21T00:00:00+00:00"
+
+            def as_dict(self):
+                return {"with_views": 0}
+
+        args = type("Args", (), {
+            "accounts": None,
+            "limit": None,
+            "max_scrolls": 1,
+            "delay": 0,
+            "resume": False,
+            "background": False,
+            "minimize_on_finish": False,
+        })()
+
+        with (
+            patch.object(cli, "_load_whitelisted_accounts",
+                         return_value=["Account A", "Account B", "Account C"]),
+            patch.object(cli, "_load_profile_batch_state", return_value={"accounts": {}}),
+            patch.object(cli, "snapshot_wechatappex_hwnds", return_value=set()),
+            patch.object(cli, "_profile_browser_hwnd", return_value=100),
+            patch.object(cli, "snapshot_browser_tab_count", return_value=1),
+            patch.object(cli, "collect_account_profile", side_effect=lambda *a, **k: FakeResult()),
+            patch.object(cli, "_write_profile_batch_state"),
+            patch.object(cli, "_print", side_effect=printed.append),
+            patch.object(cli.time, "sleep"),
+        ):
+            exit_code = cli.cmd_profile_batch(args)
+
+        self.assertEqual(exit_code, 2)  # Existing non-completed exit semantics remain unchanged.
+        self.assertEqual(len(printed), 1)
+        self.assertEqual(len(printed[0]["results"]), 3)
+        self.assertEqual(
+            [item["status"] for item in printed[0]["results"]],
+            ["account_mismatch", "account_mismatch", "account_mismatch"],
+        )
+        self.assertEqual(printed[0]["stopped_reason"], "")
 
 class WeChatAppExWindowLifecycleTests(unittest.TestCase):
     def test_snapshot_and_cleanup_never_touch_initial_or_weixin_windows(self):
