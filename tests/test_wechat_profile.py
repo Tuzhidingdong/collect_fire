@@ -417,16 +417,16 @@ class PublishDateAssociationTests(unittest.TestCase):
 
 
 class SearchFocusRegressionTests(unittest.TestCase):
-    def test_foreground_focus_uses_location_bar_and_retries_after_document_focus(self):
-        collapsed_omnibox = _FakeControl(
+    def test_expanded_search_editor_is_focused_without_clicking_location_magnifier(self):
+        editor = _FakeControl(
             class_name="OmniboxViewViews",
-            control_type="PaneControl",
-            rect=_FakeRect(0, 0, 0, 0),
+            control_type="EditControl",
+            rect=_FakeRect(150, 30, 410, 60),
         )
         location = _FakeControl(
             class_name="LocationBarView",
             control_type="PaneControl",
-            children=[collapsed_omnibox],
+            children=[editor],
             rect=_FakeRect(120, 30, 420, 60),
         )
         window = _FakeControl(
@@ -437,27 +437,26 @@ class SearchFocusRegressionTests(unittest.TestCase):
         window.activated = False
         window.SetActive = lambda: setattr(window, "activated", True)
 
-        document = _FakeControl(
-            class_name="DocumentControl",
-            control_type="DocumentControl",
-        )
-        editor = _FakeControl(
-            class_name="OmniboxViewViews",
-            control_type="EditControl",
-        )
-
         class FakeAuto:
             def __init__(self):
                 self.clicks = []
-                self.focused = iter([document, editor])
+                self.focused = None
 
             def Click(self, x, y):
                 self.clicks.append((x, y))
 
             def GetFocusedControl(self):
-                return next(self.focused)
+                return self.focused
 
         auto = FakeAuto()
+        focus_calls = []
+
+        def set_focus():
+            focus_calls.append(True)
+            auto.focused = editor
+
+        editor.SetFocus = set_focus
+
         with (
             patch("collectfire.wechat_profile._article_window", return_value=window),
             patch("collectfire.wechat_profile._require_uia", return_value=auto),
@@ -467,18 +466,75 @@ class SearchFocusRegressionTests(unittest.TestCase):
 
         self.assertTrue(result)
         self.assertTrue(window.activated)
-        location_point = (
-            location.BoundingRectangle.left + 10,
-            location.BoundingRectangle.top + 15,
+        self.assertEqual(focus_calls, [True])
+        self.assertEqual(auto.clicks, [])
+
+    def test_newly_expanded_editor_is_focused_instead_of_blind_top_chrome_click(self):
+        collapsed_editor = _FakeControl(
+            class_name="OmniboxViewViews",
+            control_type="PaneControl",
+            rect=_FakeRect(0, 0, 0, 0),
         )
-        self.assertEqual(auto.clicks.count(location_point), 2)
-        omnibox_point = (
-            collapsed_omnibox.BoundingRectangle.left + 10,
-            collapsed_omnibox.BoundingRectangle.top + 15,
+        location = _FakeControl(
+            class_name="LocationBarView",
+            control_type="PaneControl",
+            children=[collapsed_editor],
+            rect=_FakeRect(120, 30, 420, 60),
         )
-        self.assertNotIn(omnibox_point, auto.clicks)
-        self.assertIn((window.BoundingRectangle.left + 50,
-                       window.BoundingRectangle.top + 15), auto.clicks)
+        window = _FakeControl(
+            name="browser",
+            children=[location],
+            rect=_FakeRect(100, 10, 900, 700),
+        )
+        window.SetActive = lambda: None
+        document = _FakeControl(
+            class_name="DocumentControl",
+            control_type="DocumentControl",
+        )
+
+        class FakeAuto:
+            def __init__(self):
+                self.clicks = []
+                self.focused = document
+
+            def Click(self, x, y):
+                self.clicks.append((x, y))
+                if (x, y) == (location.BoundingRectangle.left + 10,
+                              location.BoundingRectangle.top + 15):
+                    # The magnifier expands the editor, but Chromium leaves focus
+                    # on the document until the newly visible editor is focused.
+                    collapsed_editor.BoundingRectangle = _FakeRect(150, 30, 410, 60)
+
+            def GetFocusedControl(self):
+                return self.focused
+
+        auto = FakeAuto()
+        focus_calls = []
+
+        def set_focus():
+            focus_calls.append(True)
+            auto.focused = collapsed_editor
+
+        collapsed_editor.SetFocus = set_focus
+
+        with (
+            patch("collectfire.wechat_profile._article_window", return_value=window),
+            patch("collectfire.wechat_profile._require_uia", return_value=auto),
+            patch("collectfire.wechat_profile.time.sleep"),
+        ):
+            result = focus_search(100, background=False)
+
+        self.assertTrue(result)
+        self.assertEqual(focus_calls, [True])
+        self.assertEqual(
+            auto.clicks,
+            [(location.BoundingRectangle.left + 10,
+              location.BoundingRectangle.top + 15)],
+        )
+        self.assertNotIn(
+            (window.BoundingRectangle.left + 50, window.BoundingRectangle.top + 15),
+            auto.clicks,
+        )
 
     def test_foreground_submit_does_not_precheck_collapsed_search_editor(self):
         class FakeValuePattern:
@@ -928,6 +984,59 @@ class ProfileCliOptionTests(unittest.TestCase):
         ])
         self.assertTrue(args.background)
         self.assertFalse(args.minimize_on_finish)
+
+    def test_profile_batch_does_not_trip_on_three_account_mismatches(self):
+        accounts = ["Missing Account A", "Missing Account B", "Missing Account C"]
+
+        class FakeProfileResult:
+            def __init__(self, account):
+                self.account = account
+                self.status = "account_mismatch"
+                self.cards = []
+                self.save_error = ""
+                self.finished_at = "2026-12-21T00:00:00+00:00"
+
+            def as_dict(self):
+                return {
+                    "account": self.account,
+                    "hwnd": 123,
+                    "status": self.status,
+                    "cards": 0,
+                    "with_views": 0,
+                    "censored_views": 0,
+                    "save_error": self.save_error,
+                    "ui_variant": {},
+                    "started_at": "",
+                    "finished_at": self.finished_at,
+                }
+
+        fake_results = [FakeProfileResult(account) for account in accounts]
+        args = self.cli.build_parser().parse_args([
+            "profile-batch", "--no-minimize", "--delay", "0",
+        ])
+
+        with (
+            patch.object(self.cli, "_load_whitelisted_accounts", return_value=accounts),
+            patch.object(self.cli, "_load_profile_batch_state", return_value={"accounts": {}}),
+            patch.object(self.cli, "snapshot_wechatappex_hwnds", return_value=set()),
+            patch.object(self.cli, "_profile_browser_hwnd", return_value=123),
+            patch.object(self.cli, "snapshot_browser_tab_count", return_value=1),
+            patch.object(self.cli, "collect_account_profile", side_effect=fake_results) as collect,
+            patch.object(self.cli, "_write_profile_batch_state") as save_state,
+            patch.object(self.cli, "_print") as print_result,
+            patch.object(self.cli.time, "sleep"),
+        ):
+            exit_code = self.cli.cmd_profile_batch(args)
+
+        payload = print_result.call_args[0][0]
+        self.assertEqual(collect.call_count, 3)
+        self.assertEqual(save_state.call_count, 3)
+        self.assertEqual([item["status"] for item in payload["results"]],
+                         ["account_mismatch"] * 3)
+        self.assertEqual(payload["stopped_reason"], "")
+        self.assertEqual(payload["status"], "completed")
+        self.assertEqual(payload["accounts_failed"], 0)
+        self.assertEqual(exit_code, 0)
 
 
 class WeChatAppExWindowLifecycleTests(unittest.TestCase):
