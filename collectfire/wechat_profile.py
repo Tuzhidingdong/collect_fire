@@ -732,17 +732,37 @@ def _close_extra_browser_tabs(
     }
 
 
+def _control_has_nonzero_rect(control) -> bool:
+    rect = _safe_attr(control, "BoundingRectangle", None)
+    try:
+        return (
+            rect is not None
+            and float(rect.right) > float(rect.left)
+            and float(rect.bottom) > float(rect.top)
+        )
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
 def _search_editor(window):
     location = _find(window, lambda c: _safe_attr(c, "ClassName") == "LocationBarView")
     if location is None:
         return None
-    editor = _find(
-        location,
-        lambda c: _safe_attr(c, "ClassName") == "OmniboxViewViews"
-        or _safe_attr(c, "ControlTypeName") == "EditControl",
-        max_depth=8,
-    )
-    return editor or location
+    editors = [
+        control
+        for control in _walk_controls(location, max_depth=8)
+        if control is not location
+        and (
+            _safe_attr(control, "ClassName") == "OmniboxViewViews"
+            or _safe_attr(control, "ControlTypeName") == "EditControl"
+        )
+    ]
+    # Prefer the expanded editor when Chromium exposes both a stale collapsed
+    # node and a newly-created visible input in the same accessibility subtree.
+    for editor in editors:
+        if _control_has_nonzero_rect(editor):
+            return editor
+    return editors[0] if editors else location
 
 
 def _is_search_editor_focused(control) -> bool:
@@ -753,6 +773,47 @@ def _is_search_editor_focused(control) -> bool:
             or _safe_attr(control, "ControlTypeName") == "EditControl"
         )
     )
+
+
+def _visible_search_editor(window):
+    editor = _search_editor(window)
+    if (
+        not _is_search_editor_focused(editor)
+        or not _control_has_nonzero_rect(editor)
+    ):
+        return None
+    return editor
+
+
+def _has_search_editor_focus(auto) -> bool:
+    try:
+        return _is_search_editor_focused(auto.GetFocusedControl())
+    except Exception:
+        return False
+
+
+def _focus_visible_search_editor(editor, auto) -> bool:
+    try:
+        editor.SetFocus()
+    except Exception:
+        pass
+    if _has_search_editor_focus(auto):
+        return True
+
+    # SetFocus can be unavailable or ignored by some Chromium UIA providers.
+    # Click only the visible editor itself; never toggle the magnifier again.
+    rect = _safe_attr(editor, "BoundingRectangle", None)
+    if rect is None:
+        return False
+    try:
+        auto.Click(
+            (int(rect.left) + int(rect.right)) // 2,
+            (int(rect.top) + int(rect.bottom)) // 2,
+        )
+    except Exception:
+        return False
+    time.sleep(0.1)
+    return _has_search_editor_focus(auto)
 
 
 def focus_search(hwnd: int, *, background: bool = False) -> bool:
@@ -768,46 +829,38 @@ def focus_search(hwnd: int, *, background: bool = False) -> bool:
         except Exception:
             return _activate_control(editor, background=True)
 
-    # In foreground mode OmniboxViewViews may be collapsed (0x0), so always
-    # activate the stable LocationBarView magnifier rather than its editor child.
+    window.SetActive()
+    time.sleep(0.5)
+    auto = _require_uia()
+
+    # The magnifier toggles the omnibox. If it is already expanded, focus the
+    # editor directly instead of accidentally collapsing it.
+    editor = _visible_search_editor(window)
+    if editor is not None:
+        return _focus_visible_search_editor(editor, auto)
+
     location = _find(
         window, lambda control: _safe_attr(control, "ClassName") == "LocationBarView"
     )
     if location is None:
         return False
-
-    auto = _require_uia()
-    window.SetActive()
-    time.sleep(0.4)
     rect = _safe_attr(location, "BoundingRectangle", None)
     if rect is None:
         return False
-    click_x, click_y = rect.left + 10, rect.top + 15
-    auto.Click(click_x, click_y)
-    time.sleep(0.5)
-    try:
-        focused = auto.GetFocusedControl()
-    except Exception:
-        focused = None
-    if _is_search_editor_focused(focused):
-        return True
+    click_x, click_y = int(rect.left) + 10, int(rect.top) + 15
 
-    # Some Chromium layouts need a click in the window's top chrome to restore
-    # the collapsed input row before the LocationBarView magnifier is clickable.
-    try:
-        window_rect = window.BoundingRectangle
-        auto.Click(window_rect.left + 50, window_rect.top + 15)
-    except Exception:
-        pass
-    time.sleep(0.1)
-    auto.Click(click_x, click_y)
-    time.sleep(0.5)
-    try:
-        focused = auto.GetFocusedControl()
-    except Exception:
-        focused = None
-    return _is_search_editor_focused(focused)
+    # Some layouts initially leave focus on DocumentControl. Re-query the
+    # subtree after every toggle before deciding whether another toggle is safe.
+    for _ in range(2):
+        auto.Click(click_x, click_y)
+        time.sleep(0.6)
+        if _has_search_editor_focus(auto):
+            return True
+        editor = _visible_search_editor(window)
+        if editor is not None:
+            return _focus_visible_search_editor(editor, auto)
 
+    return False
 
 def submit_account_search(
     hwnd: int,
