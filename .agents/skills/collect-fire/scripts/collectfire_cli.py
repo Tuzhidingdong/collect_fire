@@ -260,7 +260,12 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
         if result.status == "completed" and not result.save_error:
             consecutive_failures = 0
             completed_keys.add(account_key)
-        else:
+        elif result.status == "account_mismatch":
+            # No exact public-account card is a normal lookup miss, not a
+            # system/UI failure. Preserve its state record without tripping
+            # the consecutive system-failure circuit breaker.
+            pass
+        elif result.status == "failed":
             consecutive_failures += 1
             if profile_failure_limit_reached(consecutive_failures):
                 stopped_reason = "3 consecutive account failures"
