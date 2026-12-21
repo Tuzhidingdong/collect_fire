@@ -260,7 +260,10 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
         if result.status == "completed" and not result.save_error:
             consecutive_failures = 0
             completed_keys.add(account_key)
-        else:
+        elif result.status == "account_mismatch":
+            # No exact account card is a normal lookup miss, not a system failure.
+            pass
+        elif result.status == "failed":
             consecutive_failures += 1
             if profile_failure_limit_reached(consecutive_failures):
                 stopped_reason = "3 consecutive account failures"
@@ -280,7 +283,10 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
         "status": "stopped" if stopped_reason else "completed",
         "accounts_requested": len(accounts),
         "accounts_completed": sum(1 for item in results if item["status"] == "completed"),
-        "accounts_failed": sum(1 for item in results if item["status"] not in ("completed",)),
+        "accounts_failed": sum(
+            1 for item in results
+            if item["status"] not in ("completed", "account_mismatch")
+        ),
         "accounts_skipped": skipped,
         "stopped_reason": stopped_reason,
         "state_file": str(PROFILE_BATCH_STATE),
@@ -288,7 +294,7 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
         "results": results,
     })
     return 2 if stopped_reason or any(
-        item["status"] != "completed" for item in results
+        item["status"] not in ("completed", "account_mismatch") for item in results
     ) else 0
 
 

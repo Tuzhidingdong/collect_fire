@@ -755,6 +755,46 @@ def _is_search_editor_focused(control) -> bool:
     )
 
 
+def _expanded_search_editor_rect(control):
+    """Return the visible editor rectangle; collapsed 0x0 nodes are not usable."""
+    if not _is_search_editor_focused(control):
+        return None
+    rect = _safe_attr(control, "BoundingRectangle", None)
+    if rect is None:
+        return None
+    try:
+        if rect.right <= rect.left or rect.bottom <= rect.top:
+            return None
+    except Exception:
+        return None
+    return rect
+
+
+def _focus_search_editor(editor, rect, auto) -> bool:
+    """Focus an already-expanded editor without toggling its magnifier."""
+    try:
+        editor.SetFocus()
+    except Exception:
+        pass
+
+    try:
+        focused = auto.GetFocusedControl()
+    except Exception:
+        focused = None
+    if _is_search_editor_focused(focused):
+        return True
+
+    try:
+        auto.Click(
+            (int(rect.left) + int(rect.right)) // 2,
+            (int(rect.top) + int(rect.bottom)) // 2,
+        )
+        focused = auto.GetFocusedControl()
+    except Exception:
+        focused = None
+    return _is_search_editor_focused(focused)
+
+
 def focus_search(hwnd: int, *, background: bool = False) -> bool:
     """Expand and focus the embedded browser search field."""
     window = _article_window(hwnd)
@@ -768,45 +808,51 @@ def focus_search(hwnd: int, *, background: bool = False) -> bool:
         except Exception:
             return _activate_control(editor, background=True)
 
-    # In foreground mode OmniboxViewViews may be collapsed (0x0), so always
-    # activate the stable LocationBarView magnifier rather than its editor child.
+    window.SetActive()
+    time.sleep(0.5)
+    auto = _require_uia()
+
+    # The omnibox may already be expanded. Focus it directly; clicking its
+    # magnifier again would collapse the search field.
+    editor = _search_editor(window)
+    editor_rect = _expanded_search_editor_rect(editor)
+    if editor_rect is not None:
+        return _focus_search_editor(editor, editor_rect, auto)
+
     location = _find(
         window, lambda control: _safe_attr(control, "ClassName") == "LocationBarView"
     )
     if location is None:
         return False
-
-    auto = _require_uia()
-    window.SetActive()
-    time.sleep(0.4)
-    rect = _safe_attr(location, "BoundingRectangle", None)
-    if rect is None:
+    location_rect = _safe_attr(location, "BoundingRectangle", None)
+    if location_rect is None:
         return False
-    click_x, click_y = rect.left + 10, rect.top + 15
-    auto.Click(click_x, click_y)
-    time.sleep(0.5)
-    try:
-        focused = auto.GetFocusedControl()
-    except Exception:
-        focused = None
-    if _is_search_editor_focused(focused):
-        return True
 
-    # Some Chromium layouts need a click in the window's top chrome to restore
-    # the collapsed input row before the LocationBarView magnifier is clickable.
-    try:
-        window_rect = window.BoundingRectangle
-        auto.Click(window_rect.left + 50, window_rect.top + 15)
-    except Exception:
-        pass
-    time.sleep(0.1)
-    auto.Click(click_x, click_y)
-    time.sleep(0.5)
-    try:
-        focused = auto.GetFocusedControl()
-    except Exception:
-        focused = None
-    return _is_search_editor_focused(focused)
+    click_x, click_y = location_rect.left + 10, location_rect.top + 15
+    for attempt in range(2):
+        auto.Click(click_x, click_y)
+        time.sleep(0.6)
+
+        try:
+            focused = auto.GetFocusedControl()
+        except Exception:
+            focused = None
+        if _is_search_editor_focused(focused):
+            return True
+
+        # The magnifier may have expanded the editor while focus remained on
+        # DocumentControl. Re-query the tree before deciding to click again.
+        editor = _search_editor(window)
+        editor_rect = _expanded_search_editor_rect(editor)
+        if editor_rect is not None:
+            # Once expanded, never toggle the magnifier again, even if focus fails.
+            return _focus_search_editor(editor, editor_rect, auto)
+
+        # Only a still-collapsed/missing editor permits another magnifier click.
+        if attempt == 0:
+            continue
+
+    return False
 
 
 def submit_account_search(
