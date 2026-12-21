@@ -536,6 +536,63 @@ class SearchFocusRegressionTests(unittest.TestCase):
             auto.clicks,
         )
 
+    def test_expanded_but_unfocusable_editor_is_not_toggled_again(self):
+        editor = _FakeControl(
+            class_name="OmniboxViewViews",
+            control_type="PaneControl",
+            rect=_FakeRect(0, 0, 0, 0),
+        )
+        location = _FakeControl(
+            class_name="LocationBarView",
+            control_type="PaneControl",
+            children=[editor],
+            rect=_FakeRect(120, 30, 420, 60),
+        )
+        window = _FakeControl(
+            name="browser",
+            children=[location],
+            rect=_FakeRect(100, 10, 900, 700),
+        )
+        window.SetActive = lambda: None
+        document = _FakeControl(
+            class_name="DocumentControl",
+            control_type="DocumentControl",
+        )
+
+        class FakeAuto:
+            def __init__(self):
+                self.clicks = []
+
+            def Click(self, x, y):
+                self.clicks.append((x, y))
+                if (x, y) == (location.BoundingRectangle.left + 10,
+                              location.BoundingRectangle.top + 15):
+                    editor.BoundingRectangle = _FakeRect(150, 30, 410, 60)
+
+            def GetFocusedControl(self):
+                return document
+
+        auto = FakeAuto()
+
+        def fail_set_focus():
+            raise RuntimeError("focus unavailable")
+
+        editor.SetFocus = fail_set_focus
+
+        with (
+            patch("collectfire.wechat_profile._article_window", return_value=window),
+            patch("collectfire.wechat_profile._require_uia", return_value=auto),
+            patch("collectfire.wechat_profile.time.sleep"),
+        ):
+            result = focus_search(100, background=False)
+
+        location_point = (
+            location.BoundingRectangle.left + 10,
+            location.BoundingRectangle.top + 15,
+        )
+        self.assertFalse(result)
+        self.assertEqual(auto.clicks.count(location_point), 1)
+
     def test_foreground_submit_does_not_precheck_collapsed_search_editor(self):
         class FakeValuePattern:
             def __init__(self):

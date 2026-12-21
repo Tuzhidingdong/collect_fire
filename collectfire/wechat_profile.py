@@ -845,8 +845,8 @@ def focus_search(hwnd: int, *, background: bool = False) -> bool:
         editor = _search_editor(window)
         editor_rect = _expanded_search_editor_rect(editor)
         if editor_rect is not None:
-            if _focus_search_editor(editor, editor_rect, auto):
-                return True
+            # Once expanded, never toggle the magnifier again, even if focus fails.
+            return _focus_search_editor(editor, editor_rect, auto)
 
         # Only a still-collapsed/missing editor permits another magnifier click.
         if attempt == 0:
