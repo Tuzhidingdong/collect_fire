@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 import unittest
 from datetime import datetime
+from types import SimpleNamespace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,8 +22,10 @@ from collectfire.wechat_profile import (
     _control_matches_account,
     _header_matches_account,
     _save_cards,
+    _root_window_hwnd,
     _safe_click_point,
     _scroll_container,
+    minimize_wechatappex_window,
     card_identity,
     collect_account_profile,
     focus_search,
@@ -806,6 +809,91 @@ class AccountIdentityAndBackgroundTests(unittest.TestCase):
         self.assertTrue(profile_failure_limit_reached(4))
 
 
+class RootWindowLifecycleTests(unittest.TestCase):
+    def test_root_window_hwnd_uses_ga_root_and_falls_back_to_child(self):
+        class FakeUser32:
+            def __init__(self, root):
+                self.root = root
+                self.calls = []
+
+            def GetAncestor(self, hwnd, flag):
+                self.calls.append((hwnd.value, flag))
+                return self.root
+
+        user32 = FakeUser32(900)
+        with patch("ctypes.windll", SimpleNamespace(user32=user32), create=True):
+            self.assertEqual(_root_window_hwnd(123), 900)
+        self.assertEqual(user32.calls, [(123, 2)])
+
+        user32 = FakeUser32(0)
+        with patch("ctypes.windll", SimpleNamespace(user32=user32), create=True):
+            self.assertEqual(_root_window_hwnd(123), 123)
+
+    def test_focus_search_restores_minimized_root_before_activating_window(self):
+        editor = _FakeControl(
+            class_name="OmniboxViewViews",
+            control_type="EditControl",
+            rect=_FakeRect(150, 30, 410, 60),
+        )
+        location = _FakeControl(
+            class_name="LocationBarView",
+            children=[editor],
+            rect=_FakeRect(120, 30, 420, 60),
+        )
+        window = _FakeControl(children=[location])
+        events = []
+
+        class FakeUser32:
+            def IsIconic(self, hwnd):
+                events.append(("is_iconic", hwnd.value))
+                return 1
+
+            def ShowWindow(self, hwnd, command):
+                events.append(("show", hwnd.value, command))
+
+        class FakeAuto:
+            focused = None
+
+            def GetFocusedControl(self):
+                return self.focused
+
+        auto = FakeAuto()
+        editor.SetFocus = lambda: setattr(auto, "focused", editor)
+        window.SetActive = lambda: events.append(("activate",))
+
+        with (
+            patch("collectfire.wechat_profile._article_window", return_value=window),
+            patch("collectfire.wechat_profile._root_window_hwnd", return_value=901),
+            patch("collectfire.wechat_profile._require_uia", return_value=auto),
+            patch("ctypes.windll", SimpleNamespace(user32=FakeUser32()), create=True),
+            patch("collectfire.wechat_profile.time.sleep"),
+        ):
+            self.assertTrue(focus_search(123, background=False))
+
+        self.assertEqual(events, [
+            ("is_iconic", 901), ("show", 901, 9), ("activate",),
+        ])
+
+    def test_minimize_validated_wechatappex_hwnd_minimizes_root_ancestor(self):
+        shown = []
+
+        class FakeUser32:
+            def ShowWindow(self, hwnd, command):
+                shown.append((hwnd.value, command))
+
+        with (
+            patch(
+                "collectfire.uia.verify_window",
+                return_value={"process": "wechatappex.exe"},
+            ),
+            patch("collectfire.wechat_profile._root_window_hwnd", return_value=902),
+            patch("ctypes.windll", SimpleNamespace(user32=FakeUser32()), create=True),
+        ):
+            self.assertTrue(minimize_wechatappex_window(123))
+
+        self.assertEqual(shown, [(902, 6)])
+
+
 class BrowserTabCleanupTests(unittest.TestCase):
     def test_safe_click_rejects_all_four_close_buttons_and_offscreen_points(self):
         window_close = _FakeControl(
@@ -1175,6 +1263,21 @@ class ProfileCliOptionTests(unittest.TestCase):
             ),
         ):
             self.assertEqual(self.cli._profile_browser_hwnd(), 222)
+
+    def test_profile_browser_hwnd_rejects_multiple_embedded_candidates(self):
+        embedded = [
+            {
+                "hwnd": hwnd, "process": "wechatappex.exe",
+                "class": "Chrome_WidgetWin_0", "embedded": True,
+            }
+            for hwnd in (456, 457)
+        ]
+        with (
+            patch.object(self.cli, "enumerate_weixin_windows", return_value=[]),
+            patch.object(self.cli, "enumerate_embedded_browser_windows", return_value=embedded),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "found 2 embedded"):
+                self.cli._profile_browser_hwnd()
 
     def test_profile_batch_does_not_trip_on_three_account_mismatches(self):
         accounts = ["Missing Account A", "Missing Account B", "Missing Account C"]
