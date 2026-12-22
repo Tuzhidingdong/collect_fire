@@ -353,7 +353,7 @@ class PublishDateAssociationTests(unittest.TestCase):
         with patch("collectfire.wechat_profile._article_window", return_value=window):
             cards = _article_cards(100)
 
-        self.assertEqual(cards, [("Article A 阅读 25", "12月11日", "")])
+        self.assertEqual(cards, [("Article A 阅读 25", "12月11日", "js_article_card")])
 
     def test_article_cards_associate_following_text_date_sibling(self):
         card = _FakeControl(
@@ -374,7 +374,7 @@ class PublishDateAssociationTests(unittest.TestCase):
         with patch("collectfire.wechat_profile._article_window", return_value=window):
             cards = _article_cards(100)
 
-        self.assertEqual(cards, [("Article B 阅读 18", "今天", "")])
+        self.assertEqual(cards, [("Article B 阅读 18", "今天", "js_article_card")])
 
     def test_fresh_uia_children_associate_publish_time_group_with_card_sibling(self):
         card = _FreshChildrenControl(
@@ -404,7 +404,7 @@ class PublishDateAssociationTests(unittest.TestCase):
         with patch("collectfire.wechat_profile._article_window", return_value=window):
             cards = _article_cards(100)
 
-        self.assertEqual(cards, [("Article Fresh 阅读 25", "12月11日", "")])
+        self.assertEqual(cards, [("Article Fresh 阅读 25", "12月11日", "js_article_card")])
 
     def test_fresh_uia_children_inherit_list_item_date_through_wrapper(self):
         card = _FreshChildrenControl(
@@ -436,7 +436,7 @@ class PublishDateAssociationTests(unittest.TestCase):
         with patch("collectfire.wechat_profile._article_window", return_value=window):
             cards = _article_cards(100)
 
-        self.assertEqual(cards, [("Article Nested 阅读 18", "12月11日", "")])
+        self.assertEqual(cards, [("Article Nested 阅读 18", "12月11日", "js_article_card")])
 
 
     def test_today_publish_date_and_elapsed_hours_are_persisted(self):
