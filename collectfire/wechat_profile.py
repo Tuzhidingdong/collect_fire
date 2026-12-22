@@ -833,7 +833,38 @@ def _safe_click_point(window, x: int, y: int, auto) -> bool:
         return False
 
 
-def _focus_search_editor(editor, rect, auto, window) -> bool:
+def _is_browser_window_focused(focused, hwnd: int) -> bool:
+    """Accept focus reported on this Chromium browser window, not its document."""
+    if (
+        focused is None
+        or _safe_attr(focused, "ControlTypeName") != "WindowControl"
+        or _safe_attr(focused, "ClassName") != "Chrome_WidgetWin_0"
+    ):
+        return False
+
+    try:
+        focused_hwnd = int(_safe_attr(focused, "NativeWindowHandle", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        focused_hwnd = 0
+
+    target_hwnd = int(hwnd)
+    if focused_hwnd:
+        try:
+            root_hwnd = int(_root_window_hwnd(target_hwnd))
+        except (TypeError, ValueError, OverflowError):
+            root_hwnd = target_hwnd
+        return focused_hwnd in {target_hwnd, root_hwnd}
+
+    # Lightweight UIA mocks sometimes omit NativeWindowHandle. In that case,
+    # accept only the exact current browser window object returned for this HWND.
+    try:
+        current_window = _article_window(target_hwnd)
+        return focused is current_window or focused == current_window
+    except Exception:
+        return False
+
+
+def _focus_search_editor(editor, rect, auto, window, hwnd) -> bool:
     """Focus an already-expanded editor without toggling its magnifier."""
     try:
         editor.SetFocus()
@@ -853,11 +884,20 @@ def _focus_search_editor(editor, rect, auto, window) -> bool:
     )
     if not _safe_click_point(window, point[0], point[1], auto):
         return False
+    time.sleep(0.15)
+
     try:
         focused = auto.GetFocusedControl()
     except Exception:
         focused = None
-    return _is_search_editor_focused(focused)
+    if _is_search_editor_focused(focused):
+        return True
+    if (
+        _is_browser_window_focused(focused, hwnd)
+        and _expanded_search_editor_rect(editor) is not None
+    ):
+        return True
+    return False
 
 
 def focus_search(hwnd: int, *, background: bool = False) -> bool:
@@ -895,7 +935,7 @@ def focus_search(hwnd: int, *, background: bool = False) -> bool:
     editor = _search_editor(window)
     editor_rect = _expanded_search_editor_rect(editor)
     if editor_rect is not None:
-        return _focus_search_editor(editor, editor_rect, auto, window)
+        return _focus_search_editor(editor, editor_rect, auto, window, hwnd)
 
     location = _find(
         window, lambda control: _safe_attr(control, "ClassName") == "LocationBarView"
@@ -934,7 +974,7 @@ def focus_search(hwnd: int, *, background: bool = False) -> bool:
         editor_rect = _expanded_search_editor_rect(editor)
         if editor_rect is not None:
             # Once expanded, never toggle the magnifier again, even if focus fails.
-            return _focus_search_editor(editor, editor_rect, auto, window)
+            return _focus_search_editor(editor, editor_rect, auto, window, hwnd)
 
         # Only a still-collapsed/missing editor permits another magnifier click.
         if attempt == 0:
