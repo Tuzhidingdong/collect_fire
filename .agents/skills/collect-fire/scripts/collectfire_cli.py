@@ -340,6 +340,7 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
 
 def cmd_export(args: argparse.Namespace) -> int:
     conn = db.connect(args.db)
+    db.init_schema(conn)
     articles, metrics = db.export_csv(conn, args.out_dir)
     _print({"articles_csv": str(articles), "metrics_csv": str(metrics)})
     return 0

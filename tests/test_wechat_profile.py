@@ -133,6 +133,25 @@ class ArticleCardParsingTests(unittest.TestCase):
 
 
 class ProfileObservationPersistenceTests(unittest.TestCase):
+
+    def test_save_cards_persists_slot_metadata_to_articles(self):
+        card = parse_article_card(
+            "Article with slot 阅读 25",
+            publish_time_hint="2026-12-18",
+            card_class="other_item js_article_card",
+        )
+        card.update(slot_position=2, slot_type="secondary")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "collectfire.sqlite3"
+            _save_cards(db_path, "Example Account", [card], None)
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                row = conn.execute(
+                    "SELECT slot_position, slot_type, card_class FROM articles"
+                ).fetchone()
+
+        self.assertEqual(row, (2, "secondary", "other_item js_article_card"))
+
     def test_save_cards_appends_each_observation_without_overwriting(self):
         first = parse_article_card("Article A 阅读 10 赞 1")
         second = parse_article_card("Article A 阅读 25 赞 3")
