@@ -733,6 +733,8 @@ class SearchFocusRegressionTests(unittest.TestCase):
         class FocusedEditor:
             def __init__(self):
                 self.pattern = FakeValuePattern()
+                self.ClassName = "OmniboxViewViews"
+                self.ControlTypeName = "EditControl"
 
             def GetValuePattern(self):
                 return self.pattern
