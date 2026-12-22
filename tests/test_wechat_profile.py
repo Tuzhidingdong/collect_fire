@@ -23,6 +23,7 @@ from collectfire.wechat_profile import (
     _control_matches_account,
     _header_matches_account,
     _is_browser_window_focused,
+    _inpage_search_controls,
     _save_cards,
     _root_window_hwnd,
     _root_window_hwnd,
@@ -425,6 +426,194 @@ class PublishDateAssociationTests(unittest.TestCase):
 
 
 class SearchFocusRegressionTests(unittest.TestCase):
+    def test_inpage_search_prefers_document_edit_and_invoke_for_both_ui_variants(self):
+        variants = (
+            ("首页带名称", "公众号 / 视频号搜索", "InputView"),
+            ("结果页无名称与类名", "", ""),
+        )
+        for variant, edit_name, edit_class in variants:
+            with self.subTest(variant=variant):
+                events = []
+                account = "Example Account"
+                value_pattern = SimpleNamespace(
+                    SetValue=lambda value: events.append(("set_value", value))
+                )
+                edit = _FakeControl(
+                    name=edit_name,
+                    class_name=edit_class,
+                    control_type="EditControl",
+                    rect=_FakeRect(100, 180, 300, 220),
+                )
+                edit.GetValuePattern = lambda: value_pattern
+                invoke_pattern = _FakeInvokePattern(
+                    lambda: events.append(("invoke_search",))
+                )
+                search_button = _FakeControl(
+                    name="搜索",
+                    class_name="",
+                    control_type="ButtonControl",
+                    invoke_pattern=invoke_pattern,
+                    rect=_FakeRect(320, 180, 380, 220),
+                )
+                document = _FakeControl(
+                    class_name="Document",
+                    control_type="DocumentControl",
+                    children=[edit, search_button],
+                )
+                # This top-chrome edit must never be mistaken for the in-page input.
+                omnibox = _FakeControl(
+                    class_name="OmniboxViewViews",
+                    control_type="EditControl",
+                    rect=_FakeRect(400, 10, 700, 40),
+                )
+                window = _FakeControl(children=[omnibox, document])
+
+                class FakeAuto:
+                    def Click(self, x, y):
+                        events.append(("click", x, y))
+
+                    def SetClipboardText(self, value):
+                        events.append(("clipboard", value))
+
+                    def SendKeys(self, keys):
+                        events.append(("keys", keys))
+
+                auto = FakeAuto()
+                window.SetActive = lambda: events.append(("activate",))
+
+                found_edit, found_button = _inpage_search_controls(window)
+                self.assertIs(found_edit, edit)
+                self.assertIs(found_button, search_button)
+
+                with (
+                    patch("collectfire.wechat_profile._article_window", return_value=window),
+                    patch("collectfire.wechat_profile._root_window_hwnd", return_value=99),
+                    patch("collectfire.wechat_profile._require_uia", return_value=auto),
+                    patch("collectfire.wechat_profile.focus_search") as focus,
+                    patch("collectfire.wechat_profile.time.sleep"),
+                    patch(
+                        "ctypes.windll",
+                        SimpleNamespace(user32=SimpleNamespace(IsIconic=lambda hwnd: 0)),
+                        create=True,
+                    ),
+                ):
+                    result = submit_account_search(100, account, background=False)
+
+                self.assertTrue(result)
+                focus.assert_not_called()
+                self.assertEqual(
+                    events,
+                    [
+                        ("activate",),
+                        ("click", 200, 200),
+                        ("clipboard", account),
+                        ("keys", "{Ctrl}a{Ctrl}v"),
+                        ("invoke_search",),
+                    ],
+                )
+                self.assertTrue(invoke_pattern.invoked)
+                self.assertFalse(any(item == ("keys", "{Enter}") for item in events))
+                self.assertFalse(any(item and item[0] == "set_value" for item in events))
+
+    def test_inpage_search_without_invoke_pattern_uses_safe_button_center_click(self):
+        events = []
+        edit = _FakeControl(
+            control_type="EditControl",
+            rect=_FakeRect(100, 180, 300, 220),
+        )
+        search_button = _FakeControl(
+            name="搜索",
+            control_type="ButtonControl",
+            rect=_FakeRect(320, 180, 380, 220),
+        )
+        document = _FakeControl(
+            control_type="DocumentControl",
+            children=[edit, search_button],
+        )
+        window = _FakeControl(children=[document])
+        window.SetActive = lambda: events.append(("activate",))
+
+        class FakeAuto:
+            def Click(self, x, y):
+                events.append(("click", x, y))
+
+            def SetClipboardText(self, value):
+                events.append(("clipboard", value))
+
+            def SendKeys(self, keys):
+                events.append(("keys", keys))
+
+        with (
+            patch("collectfire.wechat_profile._article_window", return_value=window),
+            patch("collectfire.wechat_profile._root_window_hwnd", return_value=99),
+            patch("collectfire.wechat_profile._require_uia", return_value=FakeAuto()),
+            patch("collectfire.wechat_profile.focus_search") as focus,
+            patch("collectfire.wechat_profile.time.sleep"),
+            patch(
+                "ctypes.windll",
+                SimpleNamespace(user32=SimpleNamespace(IsIconic=lambda hwnd: 0)),
+                create=True,
+            ),
+        ):
+            result = submit_account_search(100, "Example Account", background=False)
+
+        self.assertTrue(result)
+        focus.assert_not_called()
+        self.assertEqual(
+            events,
+            [
+                ("activate",),
+                ("click", 200, 200),
+                ("clipboard", "Example Account"),
+                ("keys", "{Ctrl}a{Ctrl}v"),
+                ("click", 350, 200),
+            ],
+        )
+
+    def test_missing_document_search_controls_falls_back_to_legacy_omnibox(self):
+        class FakeValuePattern:
+            def __init__(self):
+                self.value = None
+
+            def SetValue(self, value):
+                self.value = value
+
+        pattern = FakeValuePattern()
+
+        class FocusedEditor:
+            ClassName = "OmniboxViewViews"
+            ControlTypeName = "EditControl"
+
+            def GetValuePattern(self):
+                return pattern
+
+        class FakeAuto:
+            def __init__(self):
+                self.keys = []
+
+            def GetFocusedControl(self):
+                return FocusedEditor()
+
+            def SendKeys(self, keys):
+                self.keys.append(keys)
+
+        window = _FakeControl(name="browser")
+        auto = FakeAuto()
+        with (
+            patch("collectfire.wechat_profile._article_window", return_value=window),
+            patch("collectfire.wechat_profile.focus_search", return_value=True) as focus,
+            patch("collectfire.wechat_profile._require_uia", return_value=auto),
+            patch("collectfire.wechat_profile._submit_inpage_search") as submit_inpage,
+            patch("collectfire.wechat_profile.time.sleep"),
+        ):
+            result = submit_account_search(100, "Example Account", background=False)
+
+        self.assertTrue(result)
+        focus.assert_called_once_with(100, background=False)
+        submit_inpage.assert_not_called()
+        self.assertEqual(pattern.value, "Example Account")
+        self.assertEqual(auto.keys, ["{Enter}"])
+
     def test_expanded_search_editor_is_focused_without_clicking_location_magnifier(self):
         editor = _FakeControl(
             class_name="OmniboxViewViews",
