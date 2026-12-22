@@ -15,6 +15,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from collectfire import db  # noqa: E402
+from collectfire.title_model import (  # noqa: E402
+    retrieve_examples,
+    score_titles,
+    train_title_model,
+)
 from collectfire.benchmark import run_benchmark  # noqa: E402
 from collectfire.content import ContentFetcher  # noqa: E402
 from collectfire.discovery import (  # noqa: E402
@@ -368,6 +373,45 @@ def cmd_quality(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def cmd_train_title_model(args: argparse.Namespace) -> int:
+    conn = None
+    try:
+        conn = db.connect(args.db)
+        payload = train_title_model(conn, args.out_dir)
+        _print(payload)
+        return 0
+    except Exception as exc:
+        _print({"status": "failed", "error": f"{type(exc).__name__}: {exc}"})
+        return 2
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def cmd_score_titles(args: argparse.Namespace) -> int:
+    try:
+        payload = score_titles(
+            args.model_dir, args.candidate, slot=args.slot, category=args.category,
+        )
+        _print(payload)
+        return 0
+    except Exception as exc:
+        _print({"status": "failed", "error": f"{type(exc).__name__}: {exc}"})
+        return 2
+
+
+def cmd_retrieve_examples(args: argparse.Namespace) -> int:
+    try:
+        payload = retrieve_examples(
+            args.model_dir, category=args.category, top_k=args.top_k,
+        )
+        _print(payload)
+        return 0
+    except Exception as exc:
+        _print({"status": "failed", "error": f"{type(exc).__name__}: {exc}"})
+        return 2
+
 def _add_profile_interaction_options(parser: argparse.ArgumentParser) -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -476,14 +520,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--db", type=Path, default=DEFAULT_DB)
     p.set_defaults(func=cmd_summary)
 
+    p = sub.add_parser("train-title-model")
+    p.add_argument("--db", type=Path, default=DEFAULT_DB)
+    p.add_argument("--out-dir", type=Path, default=Path("data/models/title_v1"))
+    p.set_defaults(func=cmd_train_title_model)
+
+    p = sub.add_parser("score-titles")
+    p.add_argument("--model-dir", type=Path, required=True)
+    p.add_argument("--slot", required=True)
+    p.add_argument("--category", default="")
+    p.add_argument("--candidate", action="append", required=True)
+    p.set_defaults(func=cmd_score_titles)
+
+    p = sub.add_parser("retrieve-examples")
+    p.add_argument("--model-dir", type=Path, required=True)
+    p.add_argument("--category", required=True)
+    p.add_argument("--top-k", type=int, default=8)
+    p.set_defaults(func=cmd_retrieve_examples)
+
     p = sub.add_parser("quality")
     p.add_argument("--db", type=Path, default=DEFAULT_DB)
     p.set_defaults(func=cmd_quality)
     return parser
 
 
-def main() -> int:
-    args = build_parser().parse_args()
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     return args.func(args)
 
 
