@@ -1,0 +1,79 @@
+{
+  "repository": "Tuzhidingdong/collect_fire",
+  "branch": "feat/collect-fire-agent-skill",
+  "pr": 1,
+  "pr_state": "draft",
+  "date": "2026-12-18",
+  "environment": {
+    "os": "Windows",
+    "python": "3.12.4",
+    "uia_library": "uiautomation 2.0.29",
+    "browser": "installed Microsoft Edge (Playwright)"
+  },
+  "automated_tests": {
+    "command": "python -m unittest discover -s tests -v",
+    "total": 52,
+    "passed": 52,
+    "failed": 0
+  },
+  "database": {
+    "engine": "SQLite",
+    "file": "data/collectfire.sqlite3 (local only, gitignored)",
+    "tables": ["articles", "metrics", "schema_meta"],
+    "articles_rows": 140,
+    "metric_observations": 0,
+    "articles_with_content": 0,
+    "csv_export": ["data/export/articles.csv", "data/export/metrics.csv"],
+    "not_visible_policy": "non-captured metrics are NULL, never 0; schema CHECK enforces it"
+  },
+  "discovery": {
+    "route": "Sogou Weixin public search in a normal headed Edge session",
+    "queries": 7,
+    "unique_articles": 140,
+    "unique_accounts": 111,
+    "whitelist_accounts": 140,
+    "timed_probe": {"elapsed_s": 20.38, "kept_articles": 4, "seconds_per_article": 5.095}
+  },
+  "content_collection": {
+    "benchmark_articles_attempted": 20,
+    "captured": 0,
+    "blocked": 20,
+    "blocked_reason": "wappoc_appmsgcaptcha (WeChat anti-bot gate)",
+    "bypass_attempted": false,
+    "note": "headed session returned the same gate; collection stopped and was not retried"
+  },
+  "read_count_collection": {
+    "method": "Windows UI Automation on the visible Weixin in-app article browser",
+    "captured": 0,
+    "blocked": 20,
+    "blocked_reason": "no article open in the Weixin in-app browser; the browser exposes no address bar, so opening a target URL requires manual user action",
+    "manual_intervention_s": 0.0,
+    "wechat_main_or_chat_window_read": false
+  },
+  "benchmark": {
+    "articles": 20,
+    "total_seconds": {"mean": 8.842, "median": 8.401, "p90": 9.124},
+    "stages": {
+      "discovery_s": {"mean": 5.095, "median": 5.095, "p90": 5.095, "n": 20},
+      "content_open_s": {"mean": 0.834, "median": 0.392, "p90": 1.121, "n": 20},
+      "content_read_s": {"mean": 8.008, "median": 8.007, "p90": 8.014, "n": 20},
+      "views_s": {"mean": null, "median": null, "p90": null, "n": 0}
+    },
+    "projection_100_articles_s": 1393.7,
+    "projection_500_articles_s": 6968.5,
+    "projection_note": "measured stages only (discovery + content attempt); views stage excluded because no WeChat article window is available"
+  },
+  "training_quality": {
+    "stratification_keys": ["account", "category", "views_bucket"],
+    "leakage_guard": "group split by account; asserts no shared article or account across train/test",
+    "age_normalization": "elapsed_hours stored per observation and bucketed into cohorts; different publication ages are not compared directly",
+    "unknown_views_bucket": "unknown (never coerced to 0)"
+  },
+  "data_policy": {
+    "real_data_location": "local data/ (gitignored)",
+    "committed": "code, tests and this sanitized report only",
+    "chat_content_read": false,
+    "captcha_bypassed": false,
+    "paid_data_used": false
+  }
+}
