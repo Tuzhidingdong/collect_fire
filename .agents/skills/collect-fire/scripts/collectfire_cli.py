@@ -35,7 +35,12 @@ from collectfire.quality import (  # noqa: E402
     group_split,
     stratified_sample,
 )
-from collectfire.uia import enumerate_weixin_windows, read_snapshot, verify_window  # noqa: E402
+from collectfire.uia import (  # noqa: E402
+    enumerate_embedded_browser_windows,
+    enumerate_weixin_windows,
+    read_snapshot,
+    verify_window,
+)
 from collectfire.wechat_profile import (  # noqa: E402
     collect_account_profile,
     minimize_wechatappex_window,
@@ -166,18 +171,36 @@ def _write_profile_batch_state(state: dict) -> None:
 
 
 def _profile_browser_hwnd() -> int:
-    """Select exactly one embedded article-browser window; never use Weixin.exe."""
-    candidates = [
+    """Prefer one top-level WeChatAppEx window, then one embedded Chromium child."""
+    top_level = [
         row for row in enumerate_weixin_windows()
         if (row.get("process") or "").casefold() == "wechatappex.exe"
         and int(row.get("hwnd") or 0) > 0
     ]
-    if len(candidates) != 1:
+    if len(top_level) > 1:
         raise RuntimeError(
             "expected exactly one WeChatAppEx article-browser window; "
-            f"found {len(candidates)} (main Weixin windows are not eligible)"
+            f"found {len(top_level)} (main Weixin windows are not eligible)"
         )
-    hwnd = int(candidates[0]["hwnd"])
+
+    if top_level:
+        selected = top_level[0]
+    else:
+        embedded = [
+            row for row in enumerate_embedded_browser_windows()
+            if (row.get("process") or "").casefold() == "wechatappex.exe"
+            and (row.get("class") or "") == "Chrome_WidgetWin_0"
+            and row.get("embedded") is True
+            and int(row.get("hwnd") or 0) > 0
+        ]
+        if len(embedded) != 1:
+            raise RuntimeError(
+                "expected exactly one top-level or embedded WeChatAppEx article-browser window; "
+                f"found {len(embedded)} embedded Chrome_WidgetWin_0 children"
+            )
+        selected = embedded[0]
+
+    hwnd = int(selected["hwnd"])
     identity = verify_window(hwnd)
     if identity.get("process", "").casefold() != "wechatappex.exe":
         raise RuntimeError("selected HWND is not WeChatAppEx; refusing profile collection")
