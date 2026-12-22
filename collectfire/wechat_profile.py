@@ -758,6 +758,59 @@ def _search_editor(window):
     return editor or location
 
 
+def _inpage_search_controls(
+    window,
+) -> tuple[object | None, object | None]:
+    """Find the paired in-page search edit and button inside DocumentControl only."""
+    documents = [
+        control
+        for control in _walk_controls(window, max_depth=22)
+        if (
+            _safe_attr(control, "ControlTypeName") == "DocumentControl"
+            or _safe_attr(control, "ClassName") == "DocumentControl"
+        )
+    ]
+
+    def has_visible_rect(control) -> bool:
+        if _is_offscreen(control):
+            return False
+        rect = _safe_attr(control, "BoundingRectangle", None)
+        if rect is None:
+            return False
+        try:
+            return (
+                float(rect.right) > float(rect.left)
+                and float(rect.bottom) > float(rect.top)
+            )
+        except (TypeError, ValueError, AttributeError):
+            return False
+
+    for document in documents:
+        controls = _walk_controls(document, max_depth=22)
+        edit = next(
+            (
+                control for control in controls
+                if _safe_attr(control, "ControlTypeName") == "EditControl"
+                and _safe_attr(control, "ClassName") != "OmniboxViewViews"
+                and has_visible_rect(control)
+            ),
+            None,
+        )
+        search_button = next(
+            (
+                control for control in controls
+                if _safe_attr(control, "ControlTypeName") == "ButtonControl"
+                and _safe_attr(control, "Name") == "搜索"
+                and has_visible_rect(control)
+            ),
+            None,
+        )
+        if edit is not None and search_button is not None:
+            return edit, search_button
+
+    return None, None
+
+
 def _is_search_editor_focused(control) -> bool:
     return bool(
         control is not None
@@ -983,6 +1036,68 @@ def focus_search(hwnd: int, *, background: bool = False) -> bool:
     return False
 
 
+def _submit_inpage_search(window, hwnd: int, account: str) -> bool:
+    """Submit a WeChat page-level search without sending Enter to Chromium."""
+    root_hwnd = _root_window_hwnd(hwnd)
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        if user32.IsIconic(ctypes.c_void_p(int(root_hwnd))):
+            user32.ShowWindow(
+                ctypes.c_void_p(int(root_hwnd)), 9  # SW_RESTORE
+            )
+            time.sleep(0.6)
+    except Exception:
+        pass
+
+    window.SetActive()
+    time.sleep(0.4)
+
+    edit, search_button = _inpage_search_controls(window)
+    if edit is None or search_button is None:
+        return False
+
+    auto = _require_uia()
+    edit_rect = _safe_attr(edit, "BoundingRectangle", None)
+    if edit_rect is None:
+        return False
+    try:
+        edit_x = (int(edit_rect.left) + int(edit_rect.right)) // 2
+        edit_y = (int(edit_rect.top) + int(edit_rect.bottom)) // 2
+    except (TypeError, ValueError, AttributeError):
+        return False
+    if not _safe_click_point(window, edit_x, edit_y, auto):
+        return False
+    time.sleep(0.15)
+
+    try:
+        auto.SetClipboardText(account)
+        auto.SendKeys("{Ctrl}a{Ctrl}v")
+    except Exception:
+        try:
+            edit.GetValuePattern().SetValue(account)
+        except Exception:
+            return False
+
+    try:
+        search_button.GetInvokePattern().Invoke()
+    except Exception:
+        button_rect = _safe_attr(search_button, "BoundingRectangle", None)
+        if button_rect is None:
+            return False
+        try:
+            button_x = (int(button_rect.left) + int(button_rect.right)) // 2
+            button_y = (int(button_rect.top) + int(button_rect.bottom)) // 2
+        except (TypeError, ValueError, AttributeError):
+            return False
+        if not _safe_click_point(window, button_x, button_y, auto):
+            return False
+
+    time.sleep(3.5)
+    return True
+
+
 def submit_account_search(
     hwnd: int,
     account: str,
@@ -1010,6 +1125,12 @@ def submit_account_search(
             raise BackgroundActionUnsupported()
         time.sleep(3.5)
         return True
+
+    # Prefer the in-page 搜一搜 controls. If this layout has none, preserve
+    # the legacy omnibox path for clients that expose only browser chrome.
+    inpage_edit, inpage_button = _inpage_search_controls(window)
+    if inpage_edit is not None and inpage_button is not None:
+        return _submit_inpage_search(window, hwnd, account)
 
     # Do not inspect _search_editor() before focus_search(): in collapsed
     # layouts the OmniboxViewViews child does not exist until LocationBarView
