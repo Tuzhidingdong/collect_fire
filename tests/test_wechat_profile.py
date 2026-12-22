@@ -766,6 +766,59 @@ class SearchFocusRegressionTests(unittest.TestCase):
         self.assertEqual(auto.focused.pattern.value, "Example Account")
         self.assertEqual(auto.keys, ["{Enter}"])
 
+    def test_foreground_submit_falls_back_to_expanded_editor_when_window_has_focus(self):
+        class FakeValuePattern:
+            def __init__(self):
+                self.value = None
+
+            def SetValue(self, value):
+                self.value = value
+
+        editor = _FakeControl(
+            class_name="OmniboxViewViews",
+            control_type="EditControl",
+            rect=_FakeRect(150, 30, 410, 60),
+        )
+        pattern = FakeValuePattern()
+        editor.GetValuePattern = lambda: pattern
+        location = _FakeControl(
+            class_name="LocationBarView",
+            children=[editor],
+        )
+        window = _FakeControl(
+            name="browser",
+            class_name="Chrome_WidgetWin_0",
+            control_type="WindowControl",
+            children=[location],
+        )
+
+        class FakeAuto:
+            def __init__(self):
+                self.keys = []
+
+            def GetFocusedControl(self):
+                return window
+
+            def SendKeys(self, keys):
+                self.keys.append(keys)
+
+        auto = FakeAuto()
+        self.assertFalse(hasattr(window, "GetValuePattern"))
+        with (
+            patch("collectfire.wechat_profile._article_window", return_value=window),
+            patch("collectfire.wechat_profile.focus_search", return_value=True),
+            patch("collectfire.wechat_profile._require_uia", return_value=auto),
+            patch("collectfire.wechat_profile.time.sleep") as sleep,
+        ):
+            result = submit_account_search(
+                100, "Example Account", background=False
+            )
+
+        self.assertTrue(result)
+        self.assertEqual(pattern.value, "Example Account")
+        self.assertEqual(auto.keys, ["{Enter}"])
+        sleep.assert_any_call(0.3)
+
 
 class AccountIdentityAndBackgroundTests(unittest.TestCase):
     def test_account_matching_is_exact_after_normalization(self):
