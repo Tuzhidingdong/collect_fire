@@ -22,6 +22,7 @@ from collectfire.wechat_profile import (
     _close_new_wechatappex_windows,
     _control_matches_account,
     _header_matches_account,
+    _is_browser_window_focused,
     _save_cards,
     _root_window_hwnd,
     _root_window_hwnd,
@@ -606,6 +607,121 @@ class SearchFocusRegressionTests(unittest.TestCase):
         self.assertFalse(result)
         self.assertEqual(auto.clicks.count(location_point), 1)
 
+    def test_expanded_search_editor_accepts_matching_browser_window_focus_after_center_click(self):
+        editor = _FakeControl(
+            class_name="OmniboxViewViews",
+            control_type="EditControl",
+            rect=_FakeRect(150, 30, 410, 60),
+        )
+        location = _FakeControl(
+            class_name="LocationBarView",
+            children=[editor],
+            rect=_FakeRect(120, 30, 420, 60),
+        )
+        window = _FakeControl(
+            name="browser",
+            children=[location],
+            rect=_FakeRect(100, 10, 900, 700),
+        )
+        window.ControlTypeName = "WindowControl"
+        window.ClassName = "Chrome_WidgetWin_0"
+        window.NativeWindowHandle = 200
+        window.SetActive = lambda: None
+
+        class FakeAuto:
+            def __init__(self):
+                self.clicks = []
+                self.focused = None
+
+            def Click(self, x, y):
+                self.clicks.append((x, y))
+                self.focused = window
+
+            def GetFocusedControl(self):
+                return self.focused
+
+        auto = FakeAuto()
+        editor.SetFocus = lambda: None
+
+        with (
+            patch("collectfire.wechat_profile._article_window", return_value=window),
+            patch("collectfire.wechat_profile._root_window_hwnd", return_value=200),
+            patch("collectfire.wechat_profile._require_uia", return_value=auto),
+            patch("collectfire.wechat_profile.time.sleep") as sleep,
+        ):
+            result = focus_search(100, background=False)
+
+        self.assertTrue(result)
+        self.assertEqual(auto.clicks, [(280, 45)])
+        sleep.assert_any_call(0.15)
+
+    def test_browser_window_focus_without_native_handle_requires_current_window_match(self):
+        window = _FakeControl()
+        window.ControlTypeName = "WindowControl"
+        window.ClassName = "Chrome_WidgetWin_0"
+        window.NativeWindowHandle = 0
+        other_window = _FakeControl()
+        other_window.ControlTypeName = "WindowControl"
+        other_window.ClassName = "Chrome_WidgetWin_0"
+        other_window.NativeWindowHandle = 0
+
+        with patch(
+            "collectfire.wechat_profile._article_window",
+            return_value=window,
+        ):
+            self.assertTrue(_is_browser_window_focused(window, 100))
+            self.assertFalse(_is_browser_window_focused(other_window, 100))
+
+    def test_expanded_editor_rejects_document_and_unmatched_browser_window_focus(self):
+        for focused in (
+            _FakeControl(class_name="Document", control_type="DocumentControl"),
+            _FakeControl(class_name="Chrome_WidgetWin_0", control_type="WindowControl", hwnd=999),
+        ):
+            with self.subTest(focused_type=focused.ControlTypeName, hwnd=focused.NativeWindowHandle):
+                editor = _FakeControl(
+                    class_name="OmniboxViewViews",
+                    control_type="EditControl",
+                    rect=_FakeRect(150, 30, 410, 60),
+                )
+                location = _FakeControl(
+                    class_name="LocationBarView",
+                    children=[editor],
+                    rect=_FakeRect(120, 30, 420, 60),
+                )
+                window = _FakeControl(
+                    name="browser",
+                    children=[location],
+                    rect=_FakeRect(100, 10, 900, 700),
+                )
+                window.ControlTypeName = "WindowControl"
+                window.ClassName = "Chrome_WidgetWin_0"
+                window.NativeWindowHandle = 100
+                window.SetActive = lambda: None
+
+                class FakeAuto:
+                    def __init__(self):
+                        self.clicks = []
+
+                    def Click(self, x, y):
+                        self.clicks.append((x, y))
+
+                    def GetFocusedControl(self):
+                        return focused
+
+                auto = FakeAuto()
+                editor.SetFocus = lambda: None
+
+                with (
+                    patch("collectfire.wechat_profile._article_window", return_value=window),
+                    patch("collectfire.wechat_profile._root_window_hwnd", return_value=200),
+                    patch("collectfire.wechat_profile._require_uia", return_value=auto),
+                    patch("collectfire.wechat_profile.time.sleep"),
+                ):
+                    result = focus_search(100, background=False)
+
+                self.assertFalse(result)
+                self.assertEqual(auto.clicks, [(280, 45)])
+
     def test_foreground_submit_does_not_precheck_collapsed_search_editor(self):
         class FakeValuePattern:
             def __init__(self):
@@ -617,6 +733,8 @@ class SearchFocusRegressionTests(unittest.TestCase):
         class FocusedEditor:
             def __init__(self):
                 self.pattern = FakeValuePattern()
+                self.ClassName = "OmniboxViewViews"
+                self.ControlTypeName = "EditControl"
 
             def GetValuePattern(self):
                 return self.pattern
@@ -649,6 +767,59 @@ class SearchFocusRegressionTests(unittest.TestCase):
         search_editor.assert_not_called()
         self.assertEqual(auto.focused.pattern.value, "Example Account")
         self.assertEqual(auto.keys, ["{Enter}"])
+
+    def test_foreground_submit_falls_back_to_expanded_editor_when_window_has_focus(self):
+        class FakeValuePattern:
+            def __init__(self):
+                self.value = None
+
+            def SetValue(self, value):
+                self.value = value
+
+        editor = _FakeControl(
+            class_name="OmniboxViewViews",
+            control_type="EditControl",
+            rect=_FakeRect(150, 30, 410, 60),
+        )
+        pattern = FakeValuePattern()
+        editor.GetValuePattern = lambda: pattern
+        location = _FakeControl(
+            class_name="LocationBarView",
+            children=[editor],
+        )
+        window = _FakeControl(
+            name="browser",
+            class_name="Chrome_WidgetWin_0",
+            control_type="WindowControl",
+            children=[location],
+        )
+
+        class FakeAuto:
+            def __init__(self):
+                self.keys = []
+
+            def GetFocusedControl(self):
+                return window
+
+            def SendKeys(self, keys):
+                self.keys.append(keys)
+
+        auto = FakeAuto()
+        self.assertFalse(hasattr(window, "GetValuePattern"))
+        with (
+            patch("collectfire.wechat_profile._article_window", return_value=window),
+            patch("collectfire.wechat_profile.focus_search", return_value=True),
+            patch("collectfire.wechat_profile._require_uia", return_value=auto),
+            patch("collectfire.wechat_profile.time.sleep") as sleep,
+        ):
+            result = submit_account_search(
+                100, "Example Account", background=False
+            )
+
+        self.assertTrue(result)
+        self.assertEqual(pattern.value, "Example Account")
+        self.assertEqual(auto.keys, ["{Enter}"])
+        sleep.assert_any_call(0.3)
 
 
 class AccountIdentityAndBackgroundTests(unittest.TestCase):
@@ -810,91 +981,6 @@ class AccountIdentityAndBackgroundTests(unittest.TestCase):
         self.assertFalse(profile_failure_limit_reached(2))
         self.assertTrue(profile_failure_limit_reached(3))
         self.assertTrue(profile_failure_limit_reached(4))
-
-
-class RootWindowLifecycleTests(unittest.TestCase):
-    def test_root_window_hwnd_uses_ga_root_and_falls_back_to_child(self):
-        class FakeUser32:
-            def __init__(self, root):
-                self.root = root
-                self.calls = []
-
-            def GetAncestor(self, hwnd, flag):
-                self.calls.append((hwnd.value, flag))
-                return self.root
-
-        user32 = FakeUser32(900)
-        with patch("ctypes.windll", SimpleNamespace(user32=user32), create=True):
-            self.assertEqual(_root_window_hwnd(123), 900)
-        self.assertEqual(user32.calls, [(123, 2)])
-
-        user32 = FakeUser32(0)
-        with patch("ctypes.windll", SimpleNamespace(user32=user32), create=True):
-            self.assertEqual(_root_window_hwnd(123), 123)
-
-    def test_focus_search_restores_minimized_root_before_activating_window(self):
-        editor = _FakeControl(
-            class_name="OmniboxViewViews",
-            control_type="EditControl",
-            rect=_FakeRect(150, 30, 410, 60),
-        )
-        location = _FakeControl(
-            class_name="LocationBarView",
-            children=[editor],
-            rect=_FakeRect(120, 30, 420, 60),
-        )
-        window = _FakeControl(children=[location])
-        events = []
-
-        class FakeUser32:
-            def IsIconic(self, hwnd):
-                events.append(("is_iconic", hwnd.value))
-                return 1
-
-            def ShowWindow(self, hwnd, command):
-                events.append(("show", hwnd.value, command))
-
-        class FakeAuto:
-            focused = None
-
-            def GetFocusedControl(self):
-                return self.focused
-
-        auto = FakeAuto()
-        editor.SetFocus = lambda: setattr(auto, "focused", editor)
-        window.SetActive = lambda: events.append(("activate",))
-
-        with (
-            patch("collectfire.wechat_profile._article_window", return_value=window),
-            patch("collectfire.wechat_profile._root_window_hwnd", return_value=901),
-            patch("collectfire.wechat_profile._require_uia", return_value=auto),
-            patch("ctypes.windll", SimpleNamespace(user32=FakeUser32()), create=True),
-            patch("collectfire.wechat_profile.time.sleep"),
-        ):
-            self.assertTrue(focus_search(123, background=False))
-
-        self.assertEqual(events, [
-            ("is_iconic", 901), ("show", 901, 9), ("activate",),
-        ])
-
-    def test_minimize_validated_wechatappex_hwnd_minimizes_root_ancestor(self):
-        shown = []
-
-        class FakeUser32:
-            def ShowWindow(self, hwnd, command):
-                shown.append((hwnd.value, command))
-
-        with (
-            patch(
-                "collectfire.uia.verify_window",
-                return_value={"process": "wechatappex.exe"},
-            ),
-            patch("collectfire.wechat_profile._root_window_hwnd", return_value=902),
-            patch("ctypes.windll", SimpleNamespace(user32=FakeUser32()), create=True),
-        ):
-            self.assertTrue(minimize_wechatappex_window(123))
-
-        self.assertEqual(shown, [(902, 6)])
 
 
 class RootWindowLifecycleTests(unittest.TestCase):
@@ -1351,21 +1437,6 @@ class ProfileCliOptionTests(unittest.TestCase):
             ),
         ):
             self.assertEqual(self.cli._profile_browser_hwnd(), 222)
-
-    def test_profile_browser_hwnd_rejects_multiple_embedded_candidates(self):
-        embedded = [
-            {
-                "hwnd": hwnd, "process": "wechatappex.exe",
-                "class": "Chrome_WidgetWin_0", "embedded": True,
-            }
-            for hwnd in (456, 457)
-        ]
-        with (
-            patch.object(self.cli, "enumerate_weixin_windows", return_value=[]),
-            patch.object(self.cli, "enumerate_embedded_browser_windows", return_value=embedded),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "found 2 embedded"):
-                self.cli._profile_browser_hwnd()
 
     def test_profile_browser_hwnd_rejects_multiple_embedded_candidates(self):
         embedded = [
