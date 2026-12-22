@@ -1018,9 +1018,19 @@ def submit_account_search(
         return False
     auto = _require_uia()
     focused = auto.GetFocusedControl()
-    if focused is None:
+    if _is_search_editor_focused(focused):
+        target = focused
+    else:
+        editor = _search_editor(window)
+        if _expanded_search_editor_rect(editor) is None:
+            return False
+        target = editor
+
+    try:
+        target.GetValuePattern().SetValue(account)
+    except Exception:
         return False
-    focused.GetValuePattern().SetValue(account)
+
     time.sleep(0.3)
     auto.SendKeys("{Enter}")
     time.sleep(3.5)
