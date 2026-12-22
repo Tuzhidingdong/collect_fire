@@ -443,8 +443,20 @@ def _close_new_wechatappex_windows(
     return {"closed_hwnds": closed, "errors": errors}
 
 
+def _root_window_hwnd(hwnd: int) -> int:
+    """Return the native root ancestor of an HWND, falling back to the HWND itself."""
+    handle = int(hwnd)
+    try:
+        import ctypes
+
+        root = ctypes.windll.user32.GetAncestor(ctypes.c_void_p(handle), 2)  # GA_ROOT
+        return int(root) if root else handle
+    except Exception:
+        return handle
+
+
 def minimize_wechatappex_window(hwnd: int) -> bool:
-    """Minimize one verified WeChatAppEx window without touching Weixin.exe."""
+    """Minimize the verified WeChatAppEx HWND's root window, never Weixin.exe."""
     from .uia import verify_window
 
     identity = verify_window(int(hwnd))
@@ -453,7 +465,8 @@ def minimize_wechatappex_window(hwnd: int) -> bool:
     try:
         import ctypes
 
-        ctypes.windll.user32.ShowWindow(ctypes.c_void_p(int(hwnd)), 6)
+        root_hwnd = _root_window_hwnd(int(hwnd))
+        ctypes.windll.user32.ShowWindow(ctypes.c_void_p(root_hwnd), 6)  # SW_MINIMIZE
         return True
     except Exception:
         return False
@@ -770,7 +783,57 @@ def _expanded_search_editor_rect(control):
     return rect
 
 
-def _focus_search_editor(editor, rect, auto) -> bool:
+def _safe_click_point(window, x: int, y: int, auto) -> bool:
+    """Click only a positive on-screen point outside every visible close button."""
+    try:
+        click_x, click_y = int(x), int(y)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+    if (
+        click_x <= 0 or click_y <= 0
+        or click_x < -10000 or click_y < -10000
+    ):
+        return False
+
+    # Inspect only the explicitly supplied WeChatAppEx window subtree.
+    for control in _walk_controls(window, max_depth=22):
+        if (
+            _safe_attr(control, "ControlTypeName") != "ButtonControl"
+            or _safe_attr(control, "ClassName") != "ImageButton"
+            or _safe_attr(control, "Name") != "关闭"
+        ):
+            continue
+        try:
+            if bool(control.IsOffscreen):
+                continue
+        except Exception:
+            # An unreadable visibility flag must not make a close target safe.
+            pass
+
+        rect = _safe_attr(control, "BoundingRectangle", None)
+        if rect is None:
+            continue
+        try:
+            left, top = float(rect.left), float(rect.top)
+            right, bottom = float(rect.right), float(rect.bottom)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if right <= left or bottom <= top:
+            continue
+
+        # Include a 2 px guard band around the close button's visible rectangle.
+        if left - 2 <= click_x <= right + 2 and top - 2 <= click_y <= bottom + 2:
+            return False
+
+    try:
+        auto.Click(click_x, click_y)
+        return True
+    except Exception:
+        return False
+
+
+def _focus_search_editor(editor, rect, auto, window) -> bool:
     """Focus an already-expanded editor without toggling its magnifier."""
     try:
         editor.SetFocus()
@@ -784,11 +847,13 @@ def _focus_search_editor(editor, rect, auto) -> bool:
     if _is_search_editor_focused(focused):
         return True
 
+    point = (
+        (int(rect.left) + int(rect.right)) // 2,
+        (int(rect.top) + int(rect.bottom)) // 2,
+    )
+    if not _safe_click_point(window, point[0], point[1], auto):
+        return False
     try:
-        auto.Click(
-            (int(rect.left) + int(rect.right)) // 2,
-            (int(rect.top) + int(rect.bottom)) // 2,
-        )
         focused = auto.GetFocusedControl()
     except Exception:
         focused = None
@@ -808,6 +873,19 @@ def focus_search(hwnd: int, *, background: bool = False) -> bool:
         except Exception:
             return _activate_control(editor, background=True)
 
+    root_hwnd = _root_window_hwnd(hwnd)
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        if user32.IsIconic(ctypes.c_void_p(int(root_hwnd))):
+            user32.ShowWindow(
+                ctypes.c_void_p(int(root_hwnd)), 9  # SW_RESTORE
+            )
+            time.sleep(0.6)
+    except Exception:
+        pass
+
     window.SetActive()
     time.sleep(0.5)
     auto = _require_uia()
@@ -817,7 +895,7 @@ def focus_search(hwnd: int, *, background: bool = False) -> bool:
     editor = _search_editor(window)
     editor_rect = _expanded_search_editor_rect(editor)
     if editor_rect is not None:
-        return _focus_search_editor(editor, editor_rect, auto)
+        return _focus_search_editor(editor, editor_rect, auto, window)
 
     location = _find(
         window, lambda control: _safe_attr(control, "ClassName") == "LocationBarView"
@@ -828,9 +906,19 @@ def focus_search(hwnd: int, *, background: bool = False) -> bool:
     if location_rect is None:
         return False
 
-    click_x, click_y = location_rect.left + 10, location_rect.top + 15
+    try:
+        left, top = int(location_rect.left), int(location_rect.top)
+        right, bottom = int(location_rect.right), int(location_rect.bottom)
+    except (TypeError, ValueError, AttributeError):
+        return False
+    if right <= left or bottom <= top:
+        return False
+    click_x = (left + right) // 2
+    click_y = (top + bottom) // 2
+
     for attempt in range(2):
-        auto.Click(click_x, click_y)
+        if not _safe_click_point(window, click_x, click_y, auto):
+            return False
         time.sleep(0.6)
 
         try:
@@ -846,7 +934,7 @@ def focus_search(hwnd: int, *, background: bool = False) -> bool:
         editor_rect = _expanded_search_editor_rect(editor)
         if editor_rect is not None:
             # Once expanded, never toggle the magnifier again, even if focus fails.
-            return _focus_search_editor(editor, editor_rect, auto)
+            return _focus_search_editor(editor, editor_rect, auto, window)
 
         # Only a still-collapsed/missing editor permits another magnifier click.
         if attempt == 0:

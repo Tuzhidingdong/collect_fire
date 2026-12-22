@@ -1,7 +1,7 @@
 """Windows UI Automation reader for visible WeChat in-app browser counters.
 
 Scope guard rails:
-- attach only to an explicitly supplied top-level HWND;
+- attach only to an explicitly supplied HWND (top-level or embedded browser);
 - verify it belongs to Weixin.exe / WeChatAppEx.exe;
 - read only text controls inside that window;
 - never persist the UIA tree or unrelated page text;
@@ -150,6 +150,101 @@ def enumerate_weixin_windows() -> list[dict]:
             "class": window.ClassName,
         })
     return windows
+
+
+def enumerate_embedded_browser_windows() -> list[dict]:
+    """Find WeChatAppEx Chromium child HWNDs embedded below Weixin.exe windows.
+
+    EnumChildWindows visits direct children and all descendants. This function
+    records identity only; UIA content is still read later from the selected
+    WeChatAppEx HWND subtree, never from the Weixin.exe parent tree.
+    """
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        enum_proc_type = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+        )
+    except (AttributeError, OSError):
+        return []
+
+    # Declare pointer-sized HWND signatures explicitly for 64-bit Windows.
+    user32.GetWindowThreadProcessId.argtypes = (
+        wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
+    )
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetClassNameW.argtypes = (
+        wintypes.HWND, wintypes.LPWSTR, ctypes.c_int
+    )
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetParent.argtypes = (wintypes.HWND,)
+    user32.GetParent.restype = wintypes.HWND
+    user32.EnumChildWindows.argtypes = (
+        wintypes.HWND, enum_proc_type, wintypes.LPARAM
+    )
+    user32.EnumChildWindows.restype = wintypes.BOOL
+    user32.EnumWindows.argtypes = (enum_proc_type, wintypes.LPARAM)
+    user32.EnumWindows.restype = wintypes.BOOL
+
+    process_cache: dict[int, str] = {}
+
+    def process_for(pid: int) -> str:
+        if pid not in process_cache:
+            process_cache[pid] = _process_name(pid)
+        return process_cache[pid]
+
+    embedded: list[dict] = []
+    seen_hwnds: set[int] = set()
+
+    def child_callback(child_hwnd, _lparam) -> bool:
+        hwnd_value = int(child_hwnd or 0)
+        if hwnd_value <= 0 or hwnd_value in seen_hwnds:
+            return True
+
+        child_pid = wintypes.DWORD()
+        if not user32.GetWindowThreadProcessId(
+            child_hwnd, ctypes.byref(child_pid)
+        ):
+            return True
+        process = process_for(int(child_pid.value))
+        if process != "wechatappex.exe":
+            return True
+
+        class_name = ctypes.create_unicode_buffer(256)
+        if user32.GetClassNameW(
+            child_hwnd, class_name, len(class_name)
+        ) <= 0 or class_name.value != "Chrome_WidgetWin_0":
+            return True
+
+        parent_hwnd = user32.GetParent(child_hwnd)
+        seen_hwnds.add(hwnd_value)
+        embedded.append({
+            "hwnd": hwnd_value,
+            "pid": int(child_pid.value),
+            "process": process,
+            "class": class_name.value,
+            "parent_hwnd": int(parent_hwnd or 0),
+            "embedded": True,
+        })
+        return True
+
+    child_proc = enum_proc_type(child_callback)
+
+    def root_callback(root_hwnd, _lparam) -> bool:
+        root_pid = wintypes.DWORD()
+        if not user32.GetWindowThreadProcessId(
+            root_hwnd, ctypes.byref(root_pid)
+        ):
+            return True
+        if process_for(int(root_pid.value)) != "weixin.exe":
+            return True
+        user32.EnumChildWindows(root_hwnd, child_proc, 0)
+        return True
+
+    root_proc = enum_proc_type(root_callback)
+    user32.EnumWindows(root_proc, 0)
+    return embedded
 
 
 def _collect_text(control, *, max_nodes: int = 6000, max_depth: int = 24) -> list[str]:
