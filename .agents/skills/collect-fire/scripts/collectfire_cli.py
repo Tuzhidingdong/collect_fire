@@ -544,7 +544,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_console_encoding() -> None:
+    """Prefer UTF-8 JSON output without failing on host-managed streams."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_console_encoding()
     args = build_parser().parse_args(argv)
     return args.func(args)
 

@@ -18,6 +18,7 @@ from collectfire.wechat_profile import (
     BackgroundActionUnsupported,
     _activate_control,
     _article_cards,
+    _assign_slot_positions,
     _close_extra_browser_tabs,
     _close_new_wechatappex_windows,
     _control_matches_account,
@@ -286,6 +287,28 @@ class PublishDateAssociationTests(unittest.TestCase):
         self.assertEqual(card["title"], "Article Today")
         self.assertEqual(card["publish_time"], "2026-12-18")
 
+
+    def test_article_cards_preserve_card_class_as_third_tuple_item(self):
+        first = _FakeControl(
+            name="Headline 阅读 25",
+            class_name="first_item article_item",
+            control_type="ButtonControl",
+        )
+        other = _FakeControl(
+            name="Secondary 阅读 10",
+            class_name="other_item article_item",
+            control_type="ButtonControl",
+        )
+        window = _FakeControl(name="browser", children=[first, other])
+
+        with patch("collectfire.wechat_profile._article_window", return_value=window):
+            cards = _article_cards(100)
+
+        self.assertEqual(cards, [
+            ("Headline 阅读 25", "", "first_item article_item"),
+            ("Secondary 阅读 10", "", "other_item article_item"),
+        ])
+
     def test_article_cards_associate_preceding_publish_time_group(self):
         card = _FakeControl(
             name="Article A 阅读 25",
@@ -311,7 +334,7 @@ class PublishDateAssociationTests(unittest.TestCase):
         with patch("collectfire.wechat_profile._article_window", return_value=window):
             cards = _article_cards(100)
 
-        self.assertEqual(cards, [("Article A 阅读 25", "12月11日")])
+        self.assertEqual(cards, [("Article A 阅读 25", "12月11日", "")])
 
     def test_article_cards_associate_following_text_date_sibling(self):
         card = _FakeControl(
@@ -332,7 +355,7 @@ class PublishDateAssociationTests(unittest.TestCase):
         with patch("collectfire.wechat_profile._article_window", return_value=window):
             cards = _article_cards(100)
 
-        self.assertEqual(cards, [("Article B 阅读 18", "今天")])
+        self.assertEqual(cards, [("Article B 阅读 18", "今天", "")])
 
     def test_fresh_uia_children_associate_publish_time_group_with_card_sibling(self):
         card = _FreshChildrenControl(
@@ -362,7 +385,7 @@ class PublishDateAssociationTests(unittest.TestCase):
         with patch("collectfire.wechat_profile._article_window", return_value=window):
             cards = _article_cards(100)
 
-        self.assertEqual(cards, [("Article Fresh 阅读 25", "12月11日")])
+        self.assertEqual(cards, [("Article Fresh 阅读 25", "12月11日", "")])
 
     def test_fresh_uia_children_inherit_list_item_date_through_wrapper(self):
         card = _FreshChildrenControl(
@@ -394,7 +417,7 @@ class PublishDateAssociationTests(unittest.TestCase):
         with patch("collectfire.wechat_profile._article_window", return_value=window):
             cards = _article_cards(100)
 
-        self.assertEqual(cards, [("Article Nested 阅读 18", "12月11日")])
+        self.assertEqual(cards, [("Article Nested 阅读 18", "12月11日", "")])
 
 
     def test_today_publish_date_and_elapsed_hours_are_persisted(self):
@@ -423,6 +446,57 @@ class PublishDateAssociationTests(unittest.TestCase):
 
         self.assertEqual(publish_time, "2026-12-18")
         self.assertEqual(elapsed, 12.0)
+
+
+
+class ArticleSlotPositionTests(unittest.TestCase):
+    def test_mult_article_push_assigns_headline_and_secondary_positions(self):
+        cards = [
+            parse_article_card(
+                "Headline 阅读 100", publish_time_hint="今天", card_class="first_item",
+            ),
+            parse_article_card(
+                "Secondary A 阅读 50", publish_time_hint="今天",
+                card_class="other_item js_article_card",
+            ),
+            parse_article_card(
+                "Secondary B 阅读 25", publish_time_hint="今天",
+                card_class="other_item js_article_card",
+            ),
+        ]
+        _assign_slot_positions(cards)
+        self.assertEqual(
+            [(card["slot_type"], card["slot_position"]) for card in cards],
+            [("headline", 1), ("secondary", 2), ("secondary", 3)],
+        )
+
+    def test_multi_first_class_is_treated_as_headline(self):
+        cards = [parse_article_card(
+            "Headline 阅读 8", publish_time_hint="今天", card_class="multi-first__item",
+        )]
+        _assign_slot_positions(cards)
+        self.assertEqual((cards[0]["slot_type"], cards[0]["slot_position"]), ("headline", 1))
+
+    def test_single_standalone_card_gets_single_slot(self):
+        cards = [parse_article_card(
+            "Standalone 阅读 17", publish_time_hint="今天",
+            card_class="article-item article-item__image-content",
+        )]
+        _assign_slot_positions(cards)
+        self.assertEqual((cards[0]["slot_type"], cards[0]["slot_position"]), ("single", 1))
+        self.assertEqual(cards[0]["card_class"], "article-item article-item__image-content")
+
+    def test_unknown_multicard_layout_falls_back_to_top_down_order(self):
+        cards = [
+            parse_article_card("Top 阅读 9", publish_time_hint="12月11日"),
+            parse_article_card("Middle 阅读 8", publish_time_hint="12月11日"),
+            parse_article_card("Bottom 阅读 7", publish_time_hint="12月11日"),
+        ]
+        _assign_slot_positions(cards)
+        self.assertEqual(
+            [(card["slot_type"], card["slot_position"]) for card in cards],
+            [("headline", 1), ("secondary", 2), ("secondary", 3)],
+        )
 
 
 class SearchFocusRegressionTests(unittest.TestCase):

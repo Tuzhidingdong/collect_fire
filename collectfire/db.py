@@ -47,6 +47,9 @@ CREATE TABLE IF NOT EXISTS articles (
     content_source    TEXT NOT NULL DEFAULT '',
     discovered_at     TEXT NOT NULL DEFAULT '',
     content_captured_at TEXT NOT NULL DEFAULT '',
+    slot_position     INTEGER,
+    slot_type         TEXT NOT NULL DEFAULT '',
+    card_class        TEXT NOT NULL DEFAULT '',
     UNIQUE (account, title, publish_time)
 );
 
@@ -82,6 +85,7 @@ ARTICLES_CSV_FIELDS = [
     "article_id", "account", "title", "content", "summary", "publish_time",
     "article_url", "category", "word_count", "paragraph_count", "image_count",
     "content_status", "content_source", "discovered_at", "content_captured_at",
+    "slot_position", "slot_type", "card_class",
 ]
 
 METRICS_CSV_FIELDS = [
@@ -102,6 +106,17 @@ def connect(path: str | Path) -> sqlite3.Connection:
 
 def init_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA_SQL)
+    # Additive upgrade for existing local databases; preserve all current rows.
+    article_columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(articles)").fetchall()
+    }
+    for column, declaration in (
+        ("slot_position", "INTEGER"),
+        ("slot_type", "TEXT NOT NULL DEFAULT ''"),
+        ("card_class", "TEXT NOT NULL DEFAULT ''"),
+    ):
+        if column not in article_columns:
+            conn.execute(f"ALTER TABLE articles ADD COLUMN {column} {declaration}")
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
         (str(SCHEMA_VERSION),),
@@ -115,8 +130,9 @@ def upsert_article(conn: sqlite3.Connection, article: ArticleRecord) -> str:
         INSERT INTO articles (
             article_id, account, title, content, summary, publish_time, article_url,
             category, word_count, paragraph_count, image_count, content_status,
-            content_source, discovered_at, content_captured_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            content_source, discovered_at, content_captured_at,
+            slot_position, slot_type, card_class
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(article_id) DO UPDATE SET
             content = CASE WHEN excluded.content <> '' THEN excluded.content ELSE articles.content END,
             summary = CASE WHEN excluded.summary <> '' THEN excluded.summary ELSE articles.summary END,
@@ -132,7 +148,10 @@ def upsert_article(conn: sqlite3.Connection, article: ArticleRecord) -> str:
             image_count = CASE WHEN excluded.image_count > 0 THEN excluded.image_count ELSE articles.image_count END,
             content_status = CASE WHEN excluded.content_status = 'captured' THEN excluded.content_status ELSE articles.content_status END,
             content_source = CASE WHEN excluded.content_source <> '' THEN excluded.content_source ELSE articles.content_source END,
-            content_captured_at = CASE WHEN excluded.content_captured_at <> '' THEN excluded.content_captured_at ELSE articles.content_captured_at END
+            content_captured_at = CASE WHEN excluded.content_captured_at <> '' THEN excluded.content_captured_at ELSE articles.content_captured_at END,
+            slot_position = COALESCE(excluded.slot_position, articles.slot_position),
+            slot_type = COALESCE(NULLIF(excluded.slot_type, ''), articles.slot_type),
+            card_class = COALESCE(NULLIF(excluded.card_class, ''), articles.card_class)
         """,
         (
             article.article_id, article.account, article.title, article.content,
@@ -140,6 +159,7 @@ def upsert_article(conn: sqlite3.Connection, article: ArticleRecord) -> str:
             article.category, article.word_count, article.paragraph_count,
             article.image_count, article.content_status, article.content_source,
             article.discovered_at or utc_now_iso(), article.content_captured_at,
+            article.slot_position, article.slot_type, article.card_class,
         ),
     )
     conn.commit()
