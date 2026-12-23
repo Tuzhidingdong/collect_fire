@@ -11,6 +11,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+try:
+    import numpy as _np  # type: ignore
+except Exception:  # NumPy is an optional acceleration only.
+    _np = None
+
 MODEL_VERSION = 2
 DEFAULT_FOLDS = 5
 MIN_ACCOUNT_SAMPLES = 3
@@ -461,6 +466,33 @@ def _fit_ridge(
         raise ValueError("Ridge training requires aligned, non-empty rows and targets")
     feature_count = max((max(row.keys(), default=-1) for row in matrix), default=-1) + 1
     count = len(matrix)
+
+    # Prefer the exact closed-form solution when NumPy is available.  Centering
+    # both X and y leaves the intercept unregularized, matching the objective
+    # optimized by the portable coordinate-descent implementation below.
+    if _np is not None and feature_count:
+        try:
+            dense = _np.zeros((count, feature_count), dtype=float)
+            for row_index, row in enumerate(matrix):
+                for feature_index, value in row.items():
+                    dense[row_index, feature_index] = float(value)
+            target_values = _np.asarray(targets, dtype=float)
+            feature_means = dense.mean(axis=0)
+            target_mean = float(target_values.mean())
+            centered_features = dense - feature_means
+            centered_targets = target_values - target_mean
+            gram = centered_features.T @ centered_features
+            gram.flat[::feature_count + 1] += float(alpha)
+            right_hand_side = centered_features.T @ centered_targets
+            solved = _np.linalg.solve(gram, right_hand_side)
+            weights = [float(value) for value in solved.tolist()]
+            intercept = target_mean - float(feature_means @ solved)
+            return {"intercept": intercept, "coefficients": weights, "alpha": alpha}
+        except Exception:
+            # Missing/broken BLAS or a singular system must not make NumPy a
+            # runtime requirement; use the same dependency-free solver below.
+            pass
+
     intercept = float(sum(targets) / count)
     prediction = [intercept] * count
     weights = [0.0] * feature_count
@@ -504,15 +536,17 @@ def _select_ridge_alpha(
     """Choose Ridge regularization by account-held-out validation inside the current fold."""
     if len(matrix) != len(targets) or len(records) != len(targets):
         raise ValueError("Ridge alpha selection requires aligned rows, targets, and records")
-    accounts = sorted({str(record.get("account") or "") for record in records if record.get("account")})
+    accounts = sorted({
+        str(record.get("account") or "").strip()
+        for record in records
+        if str(record.get("account") or "").strip()
+    })
     if len(accounts) < 2:
         return float(max(candidates))
-    splits = []
-    for held_out in accounts:
-        validation = [i for i, record in enumerate(records) if str(record.get("account") or "") == held_out]
-        training = [i for i, record in enumerate(records) if str(record.get("account") or "") != held_out]
-        if training and validation:
-            splits.append((training, validation))
+
+    # Keep each account wholly inside one validation fold while limiting the
+    # inner search to at most three fits per alpha (rather than one per account).
+    splits = list(group_kfold_splits(records, n_splits=min(3, len(accounts))))
     if not splits:
         return float(max(candidates))
     scored = []
@@ -526,10 +560,18 @@ def _select_ridge_alpha(
                 iterations=RIDGE_SELECTION_ITERATIONS,
             )
             predicted = _predict_ridge([matrix[i] for i in validation], fitted)
-            account_losses.append(statistics.fmean(
-                (predicted[j] - float(targets[index])) ** 2
-                for j, index in enumerate(validation)
-            ))
+            losses_by_account: dict[str, list[float]] = defaultdict(list)
+            for position, record_index in enumerate(validation):
+                account = str(records[record_index].get("account") or "").strip()
+                losses_by_account[account].append(
+                    (predicted[position] - float(targets[record_index])) ** 2
+                )
+            # Preserve the prior macro-average: every account contributes one
+            # mean squared error, independent of its number of validation rows.
+            account_losses.extend(
+                statistics.fmean(losses)
+                for _, losses in sorted(losses_by_account.items())
+            )
         scored.append((statistics.fmean(account_losses), float(alpha)))
     return min(scored, key=lambda item: (round(item[0], 12), -item[1]))[1]
 
