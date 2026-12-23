@@ -144,6 +144,9 @@ class ArticleRecord:
     discovered_at: str = ""
     content_captured_at: str = ""
     extra: dict = field(default_factory=dict)
+    slot_position: int | None = None
+    slot_type: str = ""
+    card_class: str = ""
 
 
 @dataclass

@@ -340,6 +340,7 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
 
 def cmd_export(args: argparse.Namespace) -> int:
     conn = db.connect(args.db)
+    db.init_schema(conn)
     articles, metrics = db.export_csv(conn, args.out_dir)
     _print({"articles_csv": str(articles), "metrics_csv": str(metrics)})
     return 0
@@ -544,7 +545,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_console_encoding() -> None:
+    """Prefer UTF-8 JSON output without failing on host-managed streams."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if not callable(reconfigure):
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_console_encoding()
     args = build_parser().parse_args(argv)
     return args.func(args)
 

@@ -130,6 +130,7 @@ def parse_article_card(
     name: str,
     *,
     publish_time_hint: str = "",
+    card_class: str = "",
     now: datetime | None = None,
 ) -> dict:
     """Parse one card's title, publication day, and visible metric readings."""
@@ -173,6 +174,9 @@ def parse_article_card(
         "publish_time": publish_time,
         "raw": text,
         "readings": readings,
+        "slot_position": None,
+        "slot_type": "",
+        "card_class": str(card_class or ""),
     }
 
 
@@ -1272,10 +1276,10 @@ def _publish_time_label(control, *, max_depth: int = 2) -> str:
     return ""
 
 
-def _article_cards(hwnd: int) -> list[tuple[str, str]]:
-    """Collect article cards and associate dates through a top-down UIA walk."""
+def _article_cards(hwnd: int) -> list[tuple[str, str, str]]:
+    """Collect article text, date hints, and UIA card classes top-down."""
     window = _article_window(hwnd)
-    cards: list[tuple[str, str]] = []
+    cards: list[tuple[str, str, str]] = []
     prefetched_children: dict[int, list] = {}
 
     def children_for(node):
@@ -1355,7 +1359,11 @@ def _article_cards(hwnd: int) -> list[tuple[str, str]]:
                 _safe_attr(child, "ClassName", "") or "",
                 _safe_attr(child, "Name", "") or "",
             ):
-                cards.append((_safe_attr(child, "Name", "") or "", child_date))
+                cards.append((
+                    _safe_attr(child, "Name", "") or "",
+                    child_date,
+                    _safe_attr(child, "ClassName", "") or "",
+                ))
                 continue
 
             walk(child, depth + 1, child_date)
@@ -1372,6 +1380,37 @@ def scroll_profile(
 ) -> None:
     window = _article_window(hwnd)
     _scroll_container(window, background=background, times=times)
+
+
+
+def _assign_slot_positions(cards: list[dict]) -> None:
+    """Assign one-based slots within each observed publication-day group."""
+    groups: dict[str, list[dict]] = {}
+    for card in cards:
+        group_key = str(card.get("publish_time") or "").strip()
+        groups.setdefault(group_key, []).append(card)
+
+    for group in groups.values():
+        next_secondary_position = 2
+        for index, card in enumerate(group):
+            card_class = str(card.get("card_class") or "").casefold()
+            if "first_item" in card_class or "multi-first__item" in card_class:
+                card["slot_type"] = "headline"
+                card["slot_position"] = 1
+            elif "other_item" in card_class:
+                card["slot_type"] = "secondary"
+                card["slot_position"] = next_secondary_position
+                next_secondary_position += 1
+            elif len(group) == 1:
+                card["slot_type"] = "single"
+                card["slot_position"] = 1
+            elif index == 0:
+                card["slot_type"] = "headline"
+                card["slot_position"] = 1
+            else:
+                card["slot_type"] = "secondary"
+                card["slot_position"] = next_secondary_position
+                next_secondary_position += 1
 
 
 def collect_account_profile(
@@ -1464,11 +1503,15 @@ def collect_account_profile(
         seen: dict[str, dict] = {}
         last_count, stable = -1, 0
         for _ in range(max(max_scrolls, 1)):
-            for name, publish_time_hint in _article_cards(hwnd):
-                parsed = parse_article_card(name, publish_time_hint=publish_time_hint)
+            for name, publish_time_hint, card_class in _article_cards(hwnd):
+                parsed = parse_article_card(
+                    name, publish_time_hint=publish_time_hint, card_class=card_class,
+                )
                 key = re.sub(r"\s+", "", parsed["title"]).casefold()
                 if key and key not in seen:
                     seen[key] = parsed
+                elif key and not seen[key].get("card_class") and card_class:
+                    seen[key]["card_class"] = card_class
 
             prompt = detect_profile_safety_prompt(hwnd)
             if prompt:
@@ -1487,6 +1530,7 @@ def collect_account_profile(
             scroll_profile(hwnd, 2, background=background)
 
         result.cards = list(seen.values())
+        _assign_slot_positions(result.cards)
         if result.status != "blocked":
             result.status = "completed" if result.cards else "failed"
             if not result.cards:
@@ -1633,6 +1677,9 @@ def _save_cards(
                 category=category,
                 content_status="not_found",
                 discovered_at=captured_at,
+                slot_position=card.get("slot_position"),
+                slot_type=card.get("slot_type", ""),
+                card_class=card.get("card_class", ""),
             ))
 
             readings = card["readings"]

@@ -102,6 +102,67 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(db.record_observation(self.conn, batch), 1)
         self.assertEqual(db.record_observation(self.conn, batch), 0)
 
+
+    def test_legacy_articles_table_migrates_idempotently_and_refetch_backfills_slots(self):
+        path = Path(self.tmp.name) / "legacy.sqlite3"
+        conn = db.connect(path)
+        try:
+            conn.execute(
+                """
+                CREATE TABLE articles (
+                    article_id TEXT PRIMARY KEY,
+                    account TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL DEFAULT '',
+                    publish_time TEXT NOT NULL DEFAULT '',
+                    article_url TEXT NOT NULL DEFAULT '',
+                    category TEXT NOT NULL DEFAULT '',
+                    word_count INTEGER NOT NULL DEFAULT 0,
+                    paragraph_count INTEGER NOT NULL DEFAULT 0,
+                    image_count INTEGER NOT NULL DEFAULT 0,
+                    content_status TEXT NOT NULL DEFAULT 'not_found'
+                        CHECK (content_status IN ('captured','blocked','failed','not_found')),
+                    content_source TEXT NOT NULL DEFAULT '',
+                    discovered_at TEXT NOT NULL DEFAULT '',
+                    content_captured_at TEXT NOT NULL DEFAULT '',
+                    UNIQUE (account, title, publish_time)
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO articles(article_id, account, title, content) VALUES (?, ?, ?, ?)",
+                ("legacy-1", "Legacy Account", "Existing title", "keep this content"),
+            )
+            conn.commit()
+
+            db.init_schema(conn)
+            db.init_schema(conn)
+            columns = {
+                row[1] for row in conn.execute("PRAGMA table_info(articles)").fetchall()
+            }
+            self.assertTrue({"slot_position", "slot_type", "card_class"}.issubset(columns))
+            existing = db.load_article(conn, "legacy-1")
+            self.assertEqual(existing["content"], "keep this content")
+            self.assertIsNone(existing["slot_position"])
+            self.assertEqual(existing["slot_type"], "")
+            self.assertEqual(existing["card_class"], "")
+
+            db.upsert_article(conn, ArticleRecord(
+                article_id="legacy-1", account="Legacy Account", title="Existing title",
+                slot_position=1, slot_type="headline", card_class="first_item",
+            ))
+            # Partial re-captures must not erase metadata already known.
+            db.upsert_article(conn, ArticleRecord(
+                article_id="legacy-1", account="Legacy Account", title="Existing title",
+            ))
+            updated = db.load_article(conn, "legacy-1")
+            self.assertEqual(updated["slot_position"], 1)
+            self.assertEqual(updated["slot_type"], "headline")
+            self.assertEqual(updated["card_class"], "first_item")
+        finally:
+            conn.close()
+
     def test_non_visible_metric_is_null_not_zero(self):
         db.upsert_article(self.conn, ArticleRecord("art_3", "A", "T3"))
         db.record_observation(self.conn, ObservationBatch(
@@ -122,7 +183,8 @@ class DatabaseTests(unittest.TestCase):
 
     def test_export_csv_and_summary(self):
         db.upsert_article(self.conn, ArticleRecord(
-            "art_5", "A", "T5", content_status="captured", content="x"))
+            "art_5", "A", "T5", content_status="captured", content="x",
+            slot_position=2, slot_type="secondary", card_class="other_item"))
         db.record_observation(self.conn, ObservationBatch(
             article_id="art_5", captured_at="2026-12-02T00:00:00+08:00",
             readings=[
@@ -133,7 +195,11 @@ class DatabaseTests(unittest.TestCase):
         out = Path(self.tmp.name) / "export"
         articles_csv, metrics_csv = db.export_csv(self.conn, out)
         with articles_csv.open(encoding="utf-8-sig") as fh:
-            self.assertEqual(len(list(csv.DictReader(fh))), 1)
+            article_rows = list(csv.DictReader(fh))
+        self.assertEqual(len(article_rows), 1)
+        self.assertEqual(article_rows[0]["slot_position"], "2")
+        self.assertEqual(article_rows[0]["slot_type"], "secondary")
+        self.assertEqual(article_rows[0]["card_class"], "other_item")
         with metrics_csv.open(encoding="utf-8-sig") as fh:
             rows = list(csv.DictReader(fh))
         self.assertEqual(len(rows), 2)
