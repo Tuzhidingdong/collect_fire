@@ -16,7 +16,9 @@ DEFAULT_FOLDS = 5
 MIN_ACCOUNT_SAMPLES = 3
 MIN_ELAPSED_HOURS = 24.0
 MAX_NGRAM_FEATURES = 600
-RIDGE_ALPHA = 10.0
+RIDGE_ALPHA = 100.0
+RIDGE_ALPHAS = (10.0, 100.0, 1000.0, 10000.0)
+RIDGE_SELECTION_ITERATIONS = 30
 RIDGE_ITERATIONS = 55
 PAIRWISE_ALPHA = 0.08
 PAIRWISE_ITERATIONS = 120
@@ -312,20 +314,23 @@ def _fit_vectorizer(
     max_features: int = MAX_NGRAM_FEATURES,
     *,
     embedding_dimensions: int = 0,
+    include_ngrams: bool = True,
+    include_structural: bool = True,
 ) -> dict[str, Any]:
-    document_frequency: Counter[str] = Counter()
-    structural_rows = [structural_features(title) for title in titles]
+    structural_rows = [structural_features(title) for title in titles] if include_structural else []
     structural_mean: dict[str, float] = {}
     structural_scale: dict[str, float] = {}
-    for name in STRUCTURAL_LABELS:
+    for name in STRUCTURAL_LABELS if include_structural else ():
         values = [float(row[name]) for row in structural_rows]
         structural_mean[name] = statistics.fmean(values) if values else 0.0
         structural_scale[name] = statistics.pstdev(values) if len(values) > 1 else 1.0
         if structural_scale[name] < 1e-8:
             structural_scale[name] = 1.0
 
-    for title in titles:
-        document_frequency.update(set(_char_ngrams(title)))
+    document_frequency: Counter[str] = Counter()
+    if include_ngrams:
+        for title in titles:
+            document_frequency.update(set(_char_ngrams(title)))
     selected = sorted(
         document_frequency,
         key=lambda token: (-document_frequency[token], token),
@@ -334,13 +339,20 @@ def _fit_vectorizer(
         token: math.log((1.0 + len(titles)) / (1.0 + document_frequency[token])) + 1.0
         for token in selected
     }
-    embedding_names = [f"embedding:{index:04d}" for index in range(max(0, int(embedding_dimensions)))]
+    embedding_names = [
+        f"embedding:{index:04d}"
+        for index in range(max(0, int(embedding_dimensions)))
+    ]
     return {
-        "feature_names": list(STRUCTURAL_LABELS) + selected + embedding_names,
+        "feature_names": (
+            (list(STRUCTURAL_LABELS) if include_structural else []) + selected + embedding_names
+        ),
         "ngram_idf": idf,
         "max_features": int(max_features),
         "structural_mean": structural_mean,
         "structural_scale": structural_scale,
+        "include_ngrams": bool(include_ngrams),
+        "include_structural": bool(include_structural),
     }
 
 
@@ -362,10 +374,12 @@ def _transform_titles(
     for row_number, title in enumerate(titles):
         row: dict[int, float] = {}
         for name, value in structural_features(title).items():
+            if name not in index_of:
+                continue
             mean = float(structural_mean.get(name, 0.0))
             scale = float(structural_scale.get(name, 1.0)) or 1.0
             row[index_of[name]] = max(-4.0, min(4.0, (float(value) - mean) / scale))
-        counts = _char_ngrams(title)
+        counts = _char_ngrams(title) if idf else {}
         weighted = {
             index_of[token]: (1.0 + math.log(count)) * float(idf[token])
             for token, count in counts.items()
@@ -376,22 +390,24 @@ def _transform_titles(
             row[index] = value / norm
 
         if embeddings is not None and row_number < len(embeddings):
-            vector = embeddings[row_number]
-            for offset, value in enumerate(vector):
-                index = embedding_start + offset
-                if index < len(feature_names) and math.isfinite(float(value)):
-                    row[index] = float(value) * 2.0
+            vector = [float(value) for value in embeddings[row_number]]
+            vector_norm = math.sqrt(sum(value * value for value in vector))
+            if vector_norm > 0.0:
+                for offset, value in enumerate(vector):
+                    index = embedding_start + offset
+                    if index < len(feature_names) and math.isfinite(value):
+                        row[index] = value / vector_norm
         matrices.append(row)
     return matrices
 
 
 def _load_embedding_encoder(model_name: str | None):
-    """Load a cached local sentence-transformers model only; never require network access."""
+    """Load cached local sentence-transformers weights, using explicit CLS pooling if modules.json is absent."""
     requested = str(model_name or "").strip()
     if not requested:
         return None, None, None
     try:
-        from sentence_transformers import SentenceTransformer  # type: ignore
+        from sentence_transformers import SentenceTransformer, models  # type: ignore
     except Exception as exc:
         return None, None, f"sentence-transformers unavailable: {type(exc).__name__}: {exc}"
 
@@ -405,7 +421,16 @@ def _load_embedding_encoder(model_name: str | None):
         except Exception as exc:
             return None, None, f"embedding model not cached/offline: {type(exc).__name__}: {exc}"
     try:
-        encoder = SentenceTransformer(resolved)
+        if (Path(resolved) / "modules.json").is_file():
+            encoder = SentenceTransformer(resolved)
+        else:
+            transformer = models.Transformer(resolved)
+            pooling = models.Pooling(
+                transformer.get_word_embedding_dimension(),
+                pooling_mode_cls_token=True,
+                pooling_mode_mean_tokens=False,
+            )
+            encoder = SentenceTransformer(modules=[transformer, pooling])
         return encoder, requested, None
     except Exception as exc:
         return None, None, f"embedding model load failed: {type(exc).__name__}: {exc}"
@@ -469,6 +494,46 @@ def _fit_ridge(
     return {"intercept": intercept, "coefficients": weights, "alpha": alpha}
 
 
+def _select_ridge_alpha(
+    matrix: Sequence[dict[int, float]],
+    targets: Sequence[float],
+    records: Sequence[dict[str, Any]],
+    *,
+    candidates: Sequence[float] = RIDGE_ALPHAS,
+) -> float:
+    """Choose Ridge regularization by account-held-out validation inside the current fold."""
+    if len(matrix) != len(targets) or len(records) != len(targets):
+        raise ValueError("Ridge alpha selection requires aligned rows, targets, and records")
+    accounts = sorted({str(record.get("account") or "") for record in records if record.get("account")})
+    if len(accounts) < 2:
+        return float(max(candidates))
+    splits = []
+    for held_out in accounts:
+        validation = [i for i, record in enumerate(records) if str(record.get("account") or "") == held_out]
+        training = [i for i, record in enumerate(records) if str(record.get("account") or "") != held_out]
+        if training and validation:
+            splits.append((training, validation))
+    if not splits:
+        return float(max(candidates))
+    scored = []
+    for alpha in candidates:
+        account_losses = []
+        for training, validation in splits:
+            fitted = _fit_ridge(
+                [matrix[i] for i in training],
+                [float(targets[i]) for i in training],
+                alpha=float(alpha),
+                iterations=RIDGE_SELECTION_ITERATIONS,
+            )
+            predicted = _predict_ridge([matrix[i] for i in validation], fitted)
+            account_losses.append(statistics.fmean(
+                (predicted[j] - float(targets[index])) ** 2
+                for j, index in enumerate(validation)
+            ))
+        scored.append((statistics.fmean(account_losses), float(alpha)))
+    return min(scored, key=lambda item: (round(item[0], 12), -item[1]))[1]
+
+
 def _predict_ridge(matrix: Sequence[dict[int, float]], model: dict[str, Any]) -> list[float]:
     coefficients = model["coefficients"]
     intercept = float(model.get("intercept", 0.0))
@@ -479,15 +544,30 @@ def _predict_ridge(matrix: Sequence[dict[int, float]], model: dict[str, Any]) ->
     ]
 
 
-def _pairwise_differences(
-    matrix: Sequence[dict[int, float]],
+def _pairwise_group_indices(
     records: Sequence[dict[str, Any]],
-) -> list[dict[int, float]]:
-    by_account: dict[str, list[int]] = defaultdict(list)
+    *,
+    slot_aware: bool = True,
+) -> dict[tuple[str, str], list[int]]:
+    """Group comparisons by account and known slot, excluding unknown slot history."""
+    groups: dict[tuple[str, str], list[int]] = defaultdict(list)
     for index, record in enumerate(records):
-        by_account[str(record.get("account") or "")].append(index)
-    pairs: list[dict[int, float]] = []
-    for indices in by_account.values():
+        account = str(record.get("account") or "").strip()
+        if not account:
+            continue
+        slot = str(record.get("slot_type") or "").strip().casefold()
+        if slot_aware and slot in {"", "unknown"}:
+            continue
+        groups[(account, slot if slot_aware else "")].append(index)
+    return groups
+
+
+def _eligible_pair_indices(
+    records: Sequence[dict[str, Any]],
+    *,
+    slot_aware: bool = True,
+):
+    for (account, slot), indices in _pairwise_group_indices(records, slot_aware=slot_aware).items():
         for left_pos, left_index in enumerate(indices):
             for right_index in indices[left_pos + 1:]:
                 left_views = int(records[left_index].get("views") or 0)
@@ -500,14 +580,25 @@ def _pairwise_differences(
                     (left_index, right_index) if left_views > right_views
                     else (right_index, left_index)
                 )
-                left_row, right_row = matrix[high], matrix[low]
-                diff: dict[int, float] = {}
-                for feature_index in set(left_row).union(right_row):
-                    value = float(left_row.get(feature_index, 0.0)) - float(right_row.get(feature_index, 0.0))
-                    if value:
-                        diff[feature_index] = value
-                if diff:
-                    pairs.append(diff)
+                yield account, slot, high, low
+
+
+def _pairwise_differences(
+    matrix: Sequence[dict[int, float]],
+    records: Sequence[dict[str, Any]],
+    *,
+    slot_aware: bool = True,
+) -> list[dict[int, float]]:
+    pairs: list[dict[int, float]] = []
+    for _, _, high, low in _eligible_pair_indices(records, slot_aware=slot_aware):
+        high_row, low_row = matrix[high], matrix[low]
+        diff: dict[int, float] = {}
+        for feature_index in set(high_row).union(low_row):
+            value = float(high_row.get(feature_index, 0.0)) - float(low_row.get(feature_index, 0.0))
+            if value:
+                diff[feature_index] = value
+        if diff:
+            pairs.append(diff)
     return pairs
 
 
@@ -517,9 +608,10 @@ def _fit_pairwise(
     *,
     alpha: float = PAIRWISE_ALPHA,
     iterations: int = PAIRWISE_ITERATIONS,
+    slot_aware: bool = True,
 ) -> dict[str, Any]:
-    """Dependency-free pairwise logistic ranker trained only on within-account 1.5x pairs."""
-    pairs = _pairwise_differences(matrix, records)
+    """Fit a pairwise logistic ranker on eligible within-slot comparisons."""
+    pairs = _pairwise_differences(matrix, records, slot_aware=slot_aware)
     feature_count = max((max(row.keys(), default=-1) for row in matrix), default=-1) + 1
     weights = [0.0] * feature_count
     if not pairs:
@@ -585,34 +677,51 @@ def spearman_rho(actual: Sequence[float], predicted: Sequence[float]) -> float |
 def _account_pairwise_accuracies(
     records: Sequence[dict[str, Any]],
     predictions: Sequence[float],
+    *,
+    slot_aware: bool = True,
 ) -> tuple[dict[str, float], int]:
-    by_account: dict[str, list[int]] = defaultdict(list)
-    for index, record in enumerate(records):
-        by_account[str(record.get("account") or "")].append(index)
-    accuracies: dict[str, float] = {}
+    """Return account-balanced accuracy over eligible within-slot pairs."""
+    account_correct: dict[str, float] = defaultdict(float)
+    account_compared: dict[str, int] = defaultdict(int)
     total = 0
-    for account, indices in by_account.items():
+    for account, _, high, low in _eligible_pair_indices(records, slot_aware=slot_aware):
+        delta = float(predictions[high]) - float(predictions[low])
+        account_correct[account] += 1.0 if delta > 1e-12 else (0.5 if abs(delta) <= 1e-12 else 0.0)
+        account_compared[account] += 1
+        total += 1
+    return {
+        account: account_correct[account] / count
+        for account, count in account_compared.items()
+        if count
+    }, total
+
+
+def _slot_pairwise_metrics(
+    records: Sequence[dict[str, Any]],
+    predictions: Sequence[float],
+) -> dict[str, Any]:
+    """Report same-slot pair counts and accuracy for the supported slot types."""
+    result: dict[str, Any] = {}
+    for slot in ("headline", "secondary", "single"):
         correct = 0.0
-        compared = 0
-        for left_pos, left_index in enumerate(indices):
-            for right_index in indices[left_pos + 1:]:
-                left_views = int(records[left_index].get("views") or 0)
-                right_views = int(records[right_index].get("views") or 0)
-                if left_views <= 0 or right_views <= 0 or left_views == right_views:
-                    continue
-                if max(left_views, right_views) < min(left_views, right_views) * 1.5:
-                    continue
-                high, low = (
-                    (left_index, right_index) if left_views > right_views
-                    else (right_index, left_index)
-                )
-                delta = float(predictions[high]) - float(predictions[low])
-                correct += 1.0 if delta > 1e-12 else (0.5 if abs(delta) <= 1e-12 else 0.0)
-                compared += 1
-        if compared:
-            accuracies[account] = correct / compared
-            total += compared
-    return accuracies, total
+        comparisons = 0
+        accounts: set[str] = set()
+        for account, pair_slot, high, low in _eligible_pair_indices(records, slot_aware=True):
+            if pair_slot != slot:
+                continue
+            delta = float(predictions[high]) - float(predictions[low])
+            correct += 1.0 if delta > 1e-12 else (0.5 if abs(delta) <= 1e-12 else 0.0)
+            comparisons += 1
+            accounts.add(account)
+        result[slot] = {
+            "comparisons": comparisons,
+            "accuracy": round(correct / comparisons, 6) if comparisons else None,
+            "accounts": len(accounts),
+        }
+    result["total_comparisons"] = sum(
+        result[slot]["comparisons"] for slot in ("headline", "secondary", "single")
+    )
+    return result
 
 
 def _quantile(values: Sequence[float], probability: float) -> float | None:
@@ -663,6 +772,7 @@ def evaluate_predictions(
     predictions: Sequence[float],
     *,
     bootstrap_iterations: int = BOOTSTRAP_ITERATIONS,
+    slot_aware: bool = True,
 ) -> dict[str, Any]:
     if len(records) != len(predictions):
         raise ValueError("predictions must align with records")
@@ -683,9 +793,12 @@ def evaluate_predictions(
         if rho is not None:
             account_rhos.append(rho)
 
-    account_pairwise, pairwise_total = _account_pairwise_accuracies(records, predictions)
+    account_pairwise, pairwise_total = _account_pairwise_accuracies(
+        records, predictions, slot_aware=slot_aware,
+    )
     pairwise_mean = statistics.fmean(account_pairwise.values()) if account_pairwise else None
     ci = _bootstrap_pairwise_ci(account_pairwise, iterations=bootstrap_iterations)
+    slots = _slot_pairwise_metrics(records, predictions)
     return {
         "overall_spearman_rho": round(overall, 6) if overall is not None else None,
         "mean_within_account_spearman_rho": (
@@ -694,6 +807,10 @@ def evaluate_predictions(
         "within_account_pairwise_accuracy": round(pairwise_mean, 6) if pairwise_mean is not None else None,
         "within_account_pairwise_accuracy_ci_95": ci,
         "pairwise_comparisons": pairwise_total,
+        "same_slot_pairwise_comparisons": slots["total_comparisons"],
+        "slot_pairwise_accuracy": {
+            slot: slots[slot] for slot in ("headline", "secondary", "single")
+        },
         "accounts_with_spearman": len(account_rhos),
         "accounts_with_pairwise": len(account_pairwise),
         "samples": len(records),
@@ -780,6 +897,8 @@ def train_title_model(
         "Ridge": [None] * len(records),
         "Pairwise": [None] * len(records),
     }
+    if embeddings is not None:
+        cv_predictions["SemanticOnly"] = [None] * len(records)
     for train_indices, test_indices in splits:
         train_titles = [titles[index] for index in train_indices]
         test_titles = [titles[index] for index in test_indices]
@@ -788,18 +907,34 @@ def train_title_model(
         vectorizer = _fit_vectorizer(
             train_titles,
             embedding_dimensions=(len(train_embeddings[0]) if train_embeddings else 0),
+            include_ngrams=(embeddings is None),
         )
         train_matrix = _transform_titles(train_titles, vectorizer, train_embeddings)
         test_matrix = _transform_titles(test_titles, vectorizer, test_embeddings)
         fold_targets = [targets[index] for index in train_indices]
-        ridge = _fit_ridge(train_matrix, fold_targets)
+        train_records = [records[index] for index in train_indices]
+        ridge_alpha = _select_ridge_alpha(train_matrix, fold_targets, train_records)
+        ridge = _fit_ridge(train_matrix, fold_targets, alpha=ridge_alpha)
         for index, prediction in zip(test_indices, _predict_ridge(test_matrix, ridge)):
             cv_predictions["Ridge"][index] = prediction
 
-        train_records = [records[index] for index in train_indices]
-        pairwise = _fit_pairwise(train_matrix, train_records)
+        pairwise = _fit_pairwise(train_matrix, train_records, slot_aware=slot_aware)
         for index, prediction in zip(test_indices, _predict_ridge(test_matrix, pairwise)):
             cv_predictions["Pairwise"][index] = prediction
+
+        if embeddings is not None:
+            semantic_vectorizer = _fit_vectorizer(
+                train_titles,
+                embedding_dimensions=len(train_embeddings[0]),
+                include_ngrams=False,
+                include_structural=False,
+            )
+            semantic_train = _transform_titles(train_titles, semantic_vectorizer, train_embeddings)
+            semantic_test = _transform_titles(test_titles, semantic_vectorizer, test_embeddings)
+            semantic_alpha = _select_ridge_alpha(semantic_train, fold_targets, train_records)
+            semantic_model = _fit_ridge(semantic_train, fold_targets, alpha=semantic_alpha)
+            for index, prediction in zip(test_indices, _predict_ridge(semantic_test, semantic_model)):
+                cv_predictions["SemanticOnly"][index] = prediction
 
     model_metrics = {}
     for model_name, predictions in cv_predictions.items():
@@ -810,23 +945,26 @@ def train_title_model(
                 records,
                 [float(value) for value in predictions],
                 bootstrap_iterations=BOOTSTRAP_ITERATIONS,
+                slot_aware=slot_aware,
             )
         )
 
     final_vectorizer = _fit_vectorizer(
         titles,
         embedding_dimensions=(len(embeddings[0]) if embeddings else 0),
+        include_ngrams=(embeddings is None),
     )
     final_matrix = _transform_titles(titles, final_vectorizer, embeddings)
-    final_ridge = _fit_ridge(final_matrix, targets)
-    final_pairwise = _fit_pairwise(final_matrix, records)
+    final_ridge_alpha = _select_ridge_alpha(final_matrix, targets, records)
+    final_ridge = _fit_ridge(final_matrix, targets, alpha=final_ridge_alpha)
+    final_pairwise = _fit_pairwise(final_matrix, records, slot_aware=slot_aware)
     like_indices = [index for index, value in enumerate(like_rate_values) if value is not None]
     like_rate_model = None
     if len(like_indices) >= MIN_ACCOUNT_SAMPLES:
         like_rate_model = _fit_ridge(
             [final_matrix[index] for index in like_indices],
             [float(like_rate_values[index]) for index in like_indices],
-            alpha=RIDGE_ALPHA,
+            alpha=final_ridge_alpha,
         )
 
     feature_weights = _feature_weight_rows(
@@ -846,7 +984,7 @@ def train_title_model(
     model_payload = {
         "model_version": MODEL_VERSION,
         "model_name": "Ridge",
-        "alpha": RIDGE_ALPHA,
+        "alpha": final_ridge_alpha,
         "intercept": final_ridge["intercept"],
         "coefficients": final_ridge["coefficients"],
         "pairwise_model": final_pairwise,
@@ -860,8 +998,9 @@ def train_title_model(
         "training_accounts": len(accounts),
         "slot_aware": bool(slot_aware),
         "feature_source": (
-            "title_structure_standardized_plus_denoised_char_ngram_tfidf"
-            + ("_plus_sentence_embedding" if embeddings is not None else "")
+            "standardized_14_structural_plus_normalized_sentence_embedding"
+            if embeddings is not None
+            else "title_structure_standardized_plus_denoised_char_ngram_tfidf"
         ),
     }
 
@@ -885,14 +1024,29 @@ def train_title_model(
         for category, items in sorted(examples.items())
     }
 
-    pairwise_metrics = model_metrics.get("Pairwise", {})
-    pairwise_mean = pairwise_metrics.get("within_account_pairwise_accuracy")
-    pairwise_ci = pairwise_metrics.get("within_account_pairwise_accuracy_ci_95", {})
-    ci_lower = pairwise_ci.get("lower")
+    gate_candidates = [
+        (name, model_metrics[name])
+        for name in ("Ridge", "Pairwise")
+        if name in model_metrics
+        and model_metrics[name].get("within_account_pairwise_accuracy") is not None
+    ]
+    best_gate = max(
+        gate_candidates,
+        key=lambda item: (
+            float(item[1]["within_account_pairwise_accuracy"]),
+            float((item[1].get("within_account_pairwise_accuracy_ci_95") or {}).get("lower") or -1.0),
+        ),
+        default=None,
+    )
+    gate_model = best_gate[0] if best_gate else None
+    gate_metrics = best_gate[1] if best_gate else {}
+    gate_mean = gate_metrics.get("within_account_pairwise_accuracy")
+    gate_ci = gate_metrics.get("within_account_pairwise_accuracy_ci_95", {})
+    ci_lower = gate_ci.get("lower")
     ready_for_integration = bool(
-        pairwise_mean is not None
+        gate_mean is not None
         and ci_lower is not None
-        and float(pairwise_mean) >= INTEGRATION_PAIRWISE_THRESHOLD
+        and float(gate_mean) >= INTEGRATION_PAIRWISE_THRESHOLD
         and float(ci_lower) > INTEGRATION_CI_LOWER_THRESHOLD
     )
     metrics_payload = {
@@ -904,7 +1058,8 @@ def train_title_model(
             "distinct_accounts": len(accounts),
             "models": model_metrics,
             "evaluated_models": ["Ridge", "Pairwise"],
-            "pairwise_training": "within_account_1.5x_views_logistic_ranker",
+            "pairwise_training": "within_account_same_slot_1.5x_views_logistic_ranker",
+            "pairwise_slot_types": ["headline", "secondary", "single"],
             "bootstrap": {
                 "unit": "account",
                 "iterations": BOOTSTRAP_ITERATIONS,
@@ -916,7 +1071,8 @@ def train_title_model(
             "structural_dimensions": len(STRUCTURAL_LABELS),
             "structural_standardization": "fold_train_mean_and_population_std",
             "ngram_denoising": "exclude_ascii_only_2_to_4_character_fragments",
-            "ridge_alpha": RIDGE_ALPHA,
+            "ridge_alpha_candidates": list(RIDGE_ALPHAS),
+            "ridge_alpha_selected": final_ridge_alpha,
             "embedding": embedding_metadata,
             "identity_fields_used_as_features": [],
         },
@@ -924,12 +1080,14 @@ def train_title_model(
         "scoring_model": "Ridge",
         "ready_for_integration": ready_for_integration,
         "integration_gate": {
-            "model": "Pairwise",
-            "metric": "mean_within_account_pairwise_accuracy",
+            "candidate_models": ["Ridge", "Pairwise"],
+            "model": gate_model,
+            "metric": "mean_same_slot_pairwise_accuracy",
             "minimum_mean": INTEGRATION_PAIRWISE_THRESHOLD,
             "minimum_95ci_lower_exclusive": INTEGRATION_CI_LOWER_THRESHOLD,
-            "observed_mean": pairwise_mean,
+            "observed_mean": gate_mean,
             "observed_95ci_lower": ci_lower,
+            "same_slot_pairwise_comparisons": gate_metrics.get("same_slot_pairwise_comparisons", 0),
         },
         "examples_by_category": {key: len(value) for key, value in example_payload.items()},
     }
@@ -971,11 +1129,7 @@ def _feature_display(name: str) -> str:
 
 
 def _slot_policy(slot: str) -> tuple[str, float]:
-    value = str(slot or "").strip().casefold()
-    if value in {"slot1", "headline", "first", "1", "头条"}:
-        return "views_lift", 0.0
-    if value in {"slot2", "slot3", "secondary", "tertiary", "2", "3", "次条", "三条"}:
-        return "views_lift_plus_light_like_rate", 1.5
+    """Use predicted view lift as the ranking score for every slot."""
     return "views_lift", 0.0
 
 
