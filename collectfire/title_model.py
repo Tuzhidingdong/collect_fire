@@ -307,7 +307,12 @@ def group_kfold_splits(records: Sequence[dict[str, Any]], n_splits: int = DEFAUL
         yield train_indices, test_indices
 
 
-def _fit_vectorizer(titles: Sequence[str], max_features: int = MAX_NGRAM_FEATURES) -> dict[str, Any]:
+def _fit_vectorizer(
+    titles: Sequence[str],
+    max_features: int = MAX_NGRAM_FEATURES,
+    *,
+    embedding_dimensions: int = 0,
+) -> dict[str, Any]:
     document_frequency: Counter[str] = Counter()
     structural_rows = [structural_features(title) for title in titles]
     structural_mean: dict[str, float] = {}
@@ -329,8 +334,9 @@ def _fit_vectorizer(titles: Sequence[str], max_features: int = MAX_NGRAM_FEATURE
         token: math.log((1.0 + len(titles)) / (1.0 + document_frequency[token])) + 1.0
         for token in selected
     }
+    embedding_names = [f"embedding:{index:04d}" for index in range(max(0, int(embedding_dimensions)))]
     return {
-        "feature_names": list(STRUCTURAL_LABELS) + selected,
+        "feature_names": list(STRUCTURAL_LABELS) + selected + embedding_names,
         "ngram_idf": idf,
         "max_features": int(max_features),
         "structural_mean": structural_mean,
@@ -779,7 +785,10 @@ def train_title_model(
         test_titles = [titles[index] for index in test_indices]
         train_embeddings = [embeddings[index] for index in train_indices] if embeddings is not None else None
         test_embeddings = [embeddings[index] for index in test_indices] if embeddings is not None else None
-        vectorizer = _fit_vectorizer(train_titles)
+        vectorizer = _fit_vectorizer(
+            train_titles,
+            embedding_dimensions=(len(train_embeddings[0]) if train_embeddings else 0),
+        )
         train_matrix = _transform_titles(train_titles, vectorizer, train_embeddings)
         test_matrix = _transform_titles(test_titles, vectorizer, test_embeddings)
         fold_targets = [targets[index] for index in train_indices]
@@ -804,7 +813,10 @@ def train_title_model(
             )
         )
 
-    final_vectorizer = _fit_vectorizer(titles)
+    final_vectorizer = _fit_vectorizer(
+        titles,
+        embedding_dimensions=(len(embeddings[0]) if embeddings else 0),
+    )
     final_matrix = _transform_titles(titles, final_vectorizer, embeddings)
     final_ridge = _fit_ridge(final_matrix, targets)
     final_pairwise = _fit_pairwise(final_matrix, records)
