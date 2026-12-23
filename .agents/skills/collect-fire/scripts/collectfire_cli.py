@@ -379,7 +379,12 @@ def cmd_train_title_model(args: argparse.Namespace) -> int:
     conn = None
     try:
         conn = db.connect(args.db)
-        payload = train_title_model(conn, args.out_dir)
+        payload = train_title_model(
+            conn,
+            args.out_dir,
+            slot_aware=args.slot_aware,
+            embedding_model=args.embedding_model,
+        )
         _print(payload)
         return 0
     except Exception as exc:
@@ -523,7 +528,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("train-title-model")
     p.add_argument("--db", type=Path, default=DEFAULT_DB)
-    p.add_argument("--out-dir", type=Path, default=Path("data/models/title_v1"))
+    p.add_argument("--out-dir", type=Path, default=Path("data/models/title_v2"))
+    slot_mode = p.add_mutually_exclusive_group()
+    slot_mode.add_argument("--slot-aware", dest="slot_aware", action="store_true")
+    slot_mode.add_argument("--no-slot-aware", dest="slot_aware", action="store_false")
+    p.set_defaults(slot_aware=True)
+    p.add_argument(
+        "--embedding-model",
+        default=None,
+        help="optional cached local sentence-transformers model, e.g. BAAI/bge-small-zh-v1.5",
+    )
     p.set_defaults(func=cmd_train_title_model)
 
     p = sub.add_parser("score-titles")
