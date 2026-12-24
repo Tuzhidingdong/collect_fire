@@ -133,6 +133,10 @@ def cmd_profile_collect(args: argparse.Namespace) -> int:
         args.hwnd, args.account,
         db_path=None if args.no_save else args.db,
         max_scrolls=args.max_scrolls,
+        stable_limit=args.stable_limit,
+        target_cards=args.target_cards,
+        scroll_delay=args.scroll_delay,
+        scroll_method=args.scroll_method,
         background=getattr(args, "background", False),
         minimize_on_finish=getattr(args, "minimize_on_finish", True),
     )
@@ -156,23 +160,26 @@ def _load_whitelisted_accounts(path: Path) -> list[str]:
     return accounts
 
 
-def _load_profile_batch_state() -> dict:
-    if not PROFILE_BATCH_STATE.exists():
+def _load_profile_batch_state(path: Path = PROFILE_BATCH_STATE) -> dict:
+    if not path.exists():
         return {"version": 1, "accounts": {}}
-    data = json.loads(PROFILE_BATCH_STATE.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
         raise ValueError("invalid profile batch state file")
     return data
 
 
-def _write_profile_batch_state(state: dict) -> None:
-    PROFILE_BATCH_STATE.parent.mkdir(parents=True, exist_ok=True)
-    temporary = PROFILE_BATCH_STATE.with_suffix(PROFILE_BATCH_STATE.suffix + ".tmp")
+def _write_profile_batch_state(
+    state: dict,
+    path: Path = PROFILE_BATCH_STATE,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(
         json.dumps(state, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    temporary.replace(PROFILE_BATCH_STATE)
+    temporary.replace(path)
 
 
 def _profile_browser_hwnd() -> int:
@@ -223,9 +230,16 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
             accounts = accounts[:args.limit]
         if args.max_scrolls < 1:
             raise ValueError("--max-scrolls must be >= 1")
+        if args.stable_limit < 1:
+            raise ValueError("--stable-limit must be >= 1")
+        if args.target_cards is not None and args.target_cards < 1:
+            raise ValueError("--target-cards must be >= 1")
+        if args.scroll_delay < 0:
+            raise ValueError("--scroll-delay must be >= 0")
         if args.delay is not None and args.delay < 0:
             raise ValueError("--delay must be >= 0")
-        state = _load_profile_batch_state()
+        state_path = args.state_file
+        state = _load_profile_batch_state(state_path)
         initial_hwnds = snapshot_wechatappex_hwnds()
         hwnd = _profile_browser_hwnd()
         initial_hwnds.add(hwnd)
@@ -257,6 +271,10 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
             db_path=DEFAULT_DB,
             max_scrolls=args.max_scrolls,
             state_path=REPO_ROOT / "data/wechat_profile_seen.json",
+            stable_limit=args.stable_limit,
+            target_cards=args.target_cards,
+            scroll_delay=args.scroll_delay,
+            scroll_method=args.scroll_method,
             background=getattr(args, "background", False),
             initial_hwnds=initial_hwnds,
             baseline_tabs=baseline_tabs,
@@ -271,7 +289,7 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
             "finished_at": result.finished_at,
         }
         try:
-            _write_profile_batch_state(state)
+            _write_profile_batch_state(state, state_path)
         except Exception as exc:
             if getattr(args, "minimize_on_finish", True):
                 minimize_wechatappex_window(hwnd)
@@ -317,7 +335,7 @@ def cmd_profile_batch(args: argparse.Namespace) -> int:
         ),
         "accounts_skipped": skipped,
         "stopped_reason": stopped_reason,
-        "state_file": str(PROFILE_BATCH_STATE),
+        "state_file": str(state_path),
         "database": str(DEFAULT_DB),
         "results": results,
     })
@@ -444,6 +462,16 @@ def _add_profile_interaction_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.set_defaults(minimize_on_finish=True)
 
+    parser.add_argument("--stable-limit", type=int, default=3)
+    parser.add_argument("--target-cards", type=int, default=None)
+    parser.add_argument("--scroll-delay", type=float, default=1.5)
+    parser.add_argument(
+        "--scroll-method",
+        choices=("end", "wheel"),
+        default="end",
+        help="foreground profile scrolling method (background mode keeps its existing behavior)",
+    )
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="collectfire training-data collection")
@@ -505,6 +533,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="seconds between accounts; default is randomized between 5 and 8 seconds",
     )
     p.add_argument("--resume", action="store_true")
+    p.add_argument("--state-file", type=Path, default=PROFILE_BATCH_STATE)
     _add_profile_interaction_options(p)
     p.set_defaults(func=cmd_profile_batch)
 

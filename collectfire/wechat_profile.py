@@ -337,8 +337,86 @@ def _activate_control(control, *, background: bool = False) -> bool:
         raise RuntimeError(f"foreground_action_failed: {type(exc).__name__}: {exc}") from exc
 
 
-def _scroll_container(window, *, background: bool = False, times: int = 1) -> bool:
-    """Scroll by UIA ScrollPattern or posted wheel messages, without cursor movement."""
+def _click_article_content_for_scroll(window, auto) -> bool:
+    """Focus visible article-list whitespace without clicking a card or browser chrome."""
+    controls = list(_walk_controls(window, max_depth=24))
+    document_rects = []
+    card_rects = []
+    for control in controls:
+        if _is_offscreen(control):
+            continue
+        rect = _safe_attr(control, "BoundingRectangle", None)
+        if rect is None:
+            continue
+        try:
+            left, top = float(rect.left), float(rect.top)
+            right, bottom = float(rect.right), float(rect.bottom)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if right <= left or bottom <= top:
+            continue
+        control_type = _safe_attr(control, "ControlTypeName", "")
+        class_name = _safe_attr(control, "ClassName", "") or ""
+        name = _safe_attr(control, "Name", "") or ""
+        if control_type == "DocumentControl" or class_name == "DocumentControl":
+            document_rects.append(((right - left) * (bottom - top), (left, top, right, bottom)))
+        if is_article_card(control_type, class_name, name):
+            card_rects.append((left, top, right, bottom))
+
+    if document_rects:
+        _, content = max(document_rects, key=lambda item: item[0])
+    else:
+        rect = _safe_attr(window, "BoundingRectangle", None)
+        if rect is None:
+            return False
+        try:
+            left, top, right, bottom = (
+                float(rect.left), float(rect.top), float(rect.right), float(rect.bottom)
+            )
+        except (TypeError, ValueError, AttributeError):
+            return False
+        top += max(48.0, (bottom - top) * 0.08)
+        content = (left, top, right, bottom)
+
+    left, top, right, bottom = content
+    if right - left < 32 or bottom - top < 32:
+        return False
+
+    def outside_cards(x: float, y: float) -> bool:
+        return not any(
+            card_left <= x <= card_right and card_top <= y <= card_bottom
+            for card_left, card_top, card_right, card_bottom in card_rects
+        )
+
+    candidate_y = [(top + bottom) / 2, top + 16, bottom - 16]
+    ordered_cards = sorted(card_rects, key=lambda item: item[1])
+    for previous, following in zip(ordered_cards, ordered_cards[1:]):
+        gap_top, gap_bottom = previous[3], following[1]
+        if gap_bottom - gap_top >= 12:
+            candidate_y.append((gap_top + gap_bottom) / 2)
+
+    margin = min(16.0, max(6.0, (right - left) * 0.02))
+    candidate_x = [right - margin, left + margin, (left + right) / 2]
+    for y in candidate_y:
+        if y < top + 6 or y > bottom - 6:
+            continue
+        for x in candidate_x:
+            if not (left + 4 <= x <= right - 4) or not outside_cards(x, y):
+                continue
+            if _safe_click_point(window, int(x), int(y), auto):
+                return True
+    return False
+
+
+def _scroll_container(
+    window,
+    *,
+    background: bool = False,
+    times: int = 1,
+    scroll_method: str = "end",
+    scroll_delay: float = 1.5,
+) -> bool:
+    """Scroll the profile list; foreground defaults to End, background behavior is unchanged."""
     count = max(int(times), 0)
     if count == 0:
         return True
@@ -373,13 +451,30 @@ def _scroll_container(window, *, background: bool = False, times: int = 1) -> bo
                 return True
         raise BackgroundActionUnsupported()
 
+    method = str(scroll_method or "").strip().casefold()
+    if method not in {"end", "wheel"}:
+        raise ValueError("scroll_method must be 'end' or 'wheel'")
+    delay = float(scroll_delay)
+    if delay < 0:
+        raise ValueError("scroll_delay must be >= 0")
+
     root = _top_level_control(window)
     root.SetActive()
     auto = _require_uia()
+    if method == "end":
+        if not _click_article_content_for_scroll(window, auto):
+            raise RuntimeError("article_list_scroll_focus_not_found")
+        auto.SendKeys("{End}")
+        if delay:
+            time.sleep(delay)
+        return True
+
     rect = window.BoundingRectangle
     auto.SetCursorPos((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
     for _ in range(count):
         auto.WheelDown(3, waitTime=0.8)
+    if delay:
+        time.sleep(delay)
     return True
 
 
@@ -1377,9 +1472,17 @@ def scroll_profile(
     times: int = 3,
     *,
     background: bool = False,
+    scroll_method: str = "end",
+    scroll_delay: float = 1.5,
 ) -> None:
     window = _article_window(hwnd)
-    _scroll_container(window, background=background, times=times)
+    _scroll_container(
+        window,
+        background=background,
+        times=times,
+        scroll_method=scroll_method,
+        scroll_delay=scroll_delay,
+    )
 
 
 
@@ -1424,6 +1527,10 @@ def collect_account_profile(
     initial_hwnds: set[int] | list[int] | tuple[int, ...] | None = None,
     baseline_tabs: int | None = None,
     minimize_on_finish: bool = False,
+    stable_limit: int = 3,
+    target_cards: int | None = None,
+    scroll_delay: float = 1.5,
+    scroll_method: str = "end",
 ) -> ProfileCollection:
     """Search and collect one public account, failing closed on identity or gates."""
     result = ProfileCollection(account=account, hwnd=int(hwnd))
@@ -1500,8 +1607,19 @@ def collect_account_profile(
             return result
         result.ui_variant["cards_visible"] = wait_for_cards(hwnd)
 
+        if int(stable_limit) < 1:
+            raise ValueError("stable_limit must be >= 1")
+        if target_cards is not None and int(target_cards) < 1:
+            raise ValueError("target_cards must be >= 1")
+        if float(scroll_delay) < 0:
+            raise ValueError("scroll_delay must be >= 0")
+        if not background and str(scroll_method).strip().casefold() not in {"end", "wheel"}:
+            raise ValueError("scroll_method must be 'end' or 'wheel'")
+
         seen: dict[str, dict] = {}
         last_count, stable = -1, 0
+        last_scroll_method = ""
+        target = int(target_cards) if target_cards is not None else None
         for _ in range(max(max_scrolls, 1)):
             for name, publish_time_hint, card_class in _article_cards(hwnd):
                 parsed = parse_article_card(
@@ -1510,6 +1628,8 @@ def collect_account_profile(
                 key = re.sub(r"\s+", "", parsed["title"]).casefold()
                 if key and key not in seen:
                     seen[key] = parsed
+                    if target is not None and len(seen) >= target:
+                        break
                 elif key and not seen[key].get("card_class") and card_class:
                     seen[key]["card_class"] = card_class
 
@@ -1520,14 +1640,36 @@ def collect_account_profile(
                 break
 
             count = len(seen)
-            if count == last_count:
+            if target is not None and count >= target:
+                break
+
+            no_growth = count == last_count
+            if no_growth:
                 stable += 1
-                if stable >= 2:
+                if stable >= int(stable_limit):
                     break
             else:
                 stable = 0
             last_count = count
-            scroll_profile(hwnd, 2, background=background)
+
+            next_method = scroll_method
+            next_times = 2
+            if (
+                not background
+                and str(scroll_method).strip().casefold() == "end"
+                and no_growth
+                and last_scroll_method == "end"
+            ):
+                next_method = "wheel"
+                next_times = 6
+            scroll_profile(
+                hwnd,
+                next_times,
+                background=background,
+                scroll_method=next_method,
+                scroll_delay=scroll_delay,
+            )
+            last_scroll_method = next_method
 
         result.cards = list(seen.values())
         _assign_slot_positions(result.cards)
