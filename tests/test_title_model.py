@@ -7,6 +7,8 @@ import json
 import math
 import sys
 import tempfile
+import types
+from unittest.mock import patch
 import unittest
 from pathlib import Path
 
@@ -22,9 +24,19 @@ from collectfire.models import (  # noqa: E402
     ObservationBatch,
 )
 from collectfire.title_model import (  # noqa: E402
+    _account_pairwise_accuracies,
+    _char_ngrams,
+    _fit_vectorizer,
+    _load_embedding_encoder,
+    _pairwise_differences,
+    _select_ridge_alpha,
+    _transform_titles,
     build_training_dataset,
+    evaluate_predictions,
     group_kfold_splits,
+    structural_features,
 )
+
 
 
 CLI_PATH = ROOT / ".agents" / "skills" / "collect-fire" / "scripts" / "collectfire_cli.py"
@@ -211,6 +223,16 @@ class TitleModelCliJsonTests(unittest.TestCase):
         self.assertEqual(trained["cv"]["strategy"], "GroupKFold")
         self.assertEqual(trained["cv"]["n_splits"], 5)
         self.assertIn("Ridge", trained["cv"]["models"])
+        self.assertIn("Pairwise", trained["cv"]["models"])
+        self.assertTrue(trained["dataset"]["slot_aware"])
+        metrics_payload = json.loads((self.model_dir / "metrics.json").read_text(encoding="utf-8"))
+        self.assertIn("ready_for_integration", metrics_payload)
+        pairwise_metrics = metrics_payload["cross_validation"]["models"]["Pairwise"]
+        self.assertEqual(
+            pairwise_metrics["within_account_pairwise_accuracy_ci_95"]["iterations"],
+            1000,
+        )
+        self.assertIn("lower", pairwise_metrics["within_account_pairwise_accuracy_ci_95"])
         for filename in ("title_model.json", "metrics.json", "examples.json"):
             self.assertTrue((self.model_dir / filename).is_file())
 
@@ -225,12 +247,29 @@ class TitleModelCliJsonTests(unittest.TestCase):
         self.assertEqual(exit_code, 0, scored)
         self.assertEqual(scored["status"], "completed")
         self.assertEqual(scored["slot"], "slot1")
+        self.assertEqual(scored["slot_scoring_policy"], "views_lift")
         self.assertEqual(len(scored["candidates"]), 2)
+        self.assertIn("slot_adjusted_score", scored["candidates"][0])
+        self.assertIn("predicted_like_rate", scored["candidates"][0])
         self.assertGreaterEqual(
-            scored["candidates"][0]["predicted_relative_lift"],
-            scored["candidates"][1]["predicted_relative_lift"],
+            scored["candidates"][0]["slot_adjusted_score"],
+            scored["candidates"][1]["slot_adjusted_score"],
         )
         self.assertIn("explanations", scored["candidates"][0])
+
+        exit_code, secondary = self._run_json([
+            "score-titles",
+            "--model-dir", str(self.model_dir),
+            "--slot", "slot2",
+            "--candidate", "电池材料的关键催化机制",
+        ])
+        self.assertEqual(exit_code, 0, secondary)
+        self.assertEqual(secondary["slot_scoring_policy"], "views_lift")
+        self.assertEqual(
+            secondary["candidates"][0]["slot_adjusted_score"],
+            secondary["candidates"][0]["predicted_relative_lift"],
+        )
+        self.assertIn("slot_adjusted_score", secondary["candidates"][0])
 
         exit_code, examples = self._run_json([
             "retrieve-examples",
@@ -244,6 +283,202 @@ class TitleModelCliJsonTests(unittest.TestCase):
         self.assertEqual(examples["count"], 2)
         self.assertTrue(all("title" in row and "relative_lift" in row for row in examples["examples"]))
         self.assertTrue(all("account" not in row and "article_id" not in row for row in examples["examples"]))
+
+
+
+class SlotAwareTitleDatasetTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conn = db.connect(Path(self.tmp.name) / "slot-training.sqlite3")
+        db.init_schema(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _add_sample(self, article_id, account, slot_type, views):
+        db.upsert_article(self.conn, ArticleRecord(
+            article_id=article_id,
+            account=account,
+            title=f"{slot_type} 槽位催化标题 {article_id}",
+            category="催化",
+            slot_type=slot_type,
+        ))
+        db.record_observation(self.conn, ObservationBatch(
+            article_id=article_id,
+            captured_at="2026-12-20T12:00:00+08:00",
+            elapsed_hours=72.0,
+            readings=[
+                MetricReading("views", Availability.CAPTURED, value=views, source="uia"),
+            ],
+        ))
+
+    def test_slot_baseline_preferred_and_sparse_slot_falls_back_to_account(self):
+        for index, views in enumerate((100, 200, 400), start=1):
+            self._add_sample(f"headline-{index}", "Account A", "headline", views)
+        for index, views in enumerate((800, 1000), start=1):
+            self._add_sample(f"secondary-{index}", "Account A", "secondary", views)
+        for index, views in enumerate((50, 80), start=1):
+            self._add_sample(f"sparse-{index}", "Sparse Account", "single", views)
+
+        result = build_training_dataset(self.conn)
+        records = {row["article_id"]: row for row in result["records"]}
+
+        self.assertEqual(set(records), {
+            "headline-1", "headline-2", "headline-3", "secondary-1", "secondary-2",
+        })
+        self.assertAlmostEqual(records["headline-2"]["median_log_views"], math.log1p(200))
+        self.assertEqual(records["headline-2"]["baseline_scope"], "account_slot")
+        self.assertAlmostEqual(records["secondary-1"]["median_log_views"], math.log1p(400))
+        self.assertEqual(records["secondary-1"]["baseline_scope"], "account")
+        self.assertIsInstance(records["secondary-1"]["slot_type"], str)
+        self.assertTrue(math.isfinite(records["secondary-1"]["z_score"]))
+        self.assertEqual(result["stats"]["slot_baseline_groups"], 1)
+        self.assertEqual(result["stats"]["account_fallback_groups"], 1)
+        self.assertEqual(result["stats"]["excluded_accounts_below_minimum"], 2)
+
+    def test_disabling_slot_aware_uses_account_baseline_for_each_slot(self):
+        for index, views in enumerate((100, 200, 400), start=1):
+            self._add_sample(f"headline-{index}", "Account A", "headline", views)
+        for index, views in enumerate((800, 1000), start=1):
+            self._add_sample(f"secondary-{index}", "Account A", "secondary", views)
+
+        result = build_training_dataset(self.conn, slot_aware=False)
+        records = {row["article_id"]: row for row in result["records"]}
+        self.assertAlmostEqual(records["headline-2"]["median_log_views"], math.log1p(400))
+        self.assertEqual(records["headline-2"]["baseline_scope"], "account")
+        self.assertEqual(result["stats"]["slot_aware"], False)
+
+    def test_structural_vector_is_fixed_and_short_ascii_ngrams_are_removed(self):
+        features = structural_features("Nature：催化提升2倍？")
+        self.assertEqual(len(features), 14)
+        ngrams = _char_ngrams("Nature 2x 催化")
+        self.assertNotIn("ngram:2:na", ngrams)
+        self.assertNotIn("ngram:2:2x", ngrams)
+        self.assertTrue(any("催化" in token for token in ngrams))
+
+
+class TitleModelCliOptionTests(unittest.TestCase):
+    def test_train_parser_defaults_to_slot_aware_and_accepts_local_embedding_model(self):
+        default_args = CLI.build_parser().parse_args(["train-title-model"])
+        self.assertTrue(default_args.slot_aware)
+        self.assertIsNone(default_args.embedding_model)
+
+        configured = CLI.build_parser().parse_args([
+            "train-title-model",
+            "--no-slot-aware",
+            "--embedding-model",
+            "BAAI/bge-small-zh-v1.5",
+        ])
+        self.assertFalse(configured.slot_aware)
+        self.assertEqual(configured.embedding_model, "BAAI/bge-small-zh-v1.5")
+
+
+
+class SameSlotPairwiseIsolationTests(unittest.TestCase):
+    def test_pairs_never_cross_slot_and_unknown_slots_are_excluded(self):
+        records = [
+            {"account": "A", "slot_type": "headline", "views": 100},
+            {"account": "A", "slot_type": "headline", "views": 200},
+            {"account": "A", "slot_type": "secondary", "views": 400},
+            {"account": "A", "slot_type": "secondary", "views": 800},
+            {"account": "B", "slot_type": "", "views": 100},
+            {"account": "B", "slot_type": "unknown", "views": 300},
+            {"account": "C", "slot_type": "single", "views": 100},
+            {"account": "C", "slot_type": "headline", "views": 500},
+        ]
+        matrix = [{index: 1.0} for index in range(len(records))]
+        self.assertEqual(len(_pairwise_differences(matrix, records, slot_aware=True)), 2)
+        accuracy, total = _account_pairwise_accuracies(
+            records, [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+            slot_aware=True,
+        )
+        self.assertEqual(total, 2)
+        self.assertEqual(accuracy, {"A": 1.0})
+
+    def test_metrics_split_same_slot_pairs_by_slot_type(self):
+        records = [
+            {"account": "A", "slot_type": "headline", "views": 100, "relative_lift": -1.0},
+            {"account": "A", "slot_type": "headline", "views": 200, "relative_lift": 1.0},
+            {"account": "A", "slot_type": "secondary", "views": 100, "relative_lift": -1.0},
+            {"account": "A", "slot_type": "secondary", "views": 150, "relative_lift": 1.0},
+            {"account": "B", "slot_type": "single", "views": 100, "relative_lift": -1.0},
+            {"account": "B", "slot_type": "single", "views": 200, "relative_lift": 1.0},
+            {"account": "B", "slot_type": "unknown", "views": 50, "relative_lift": -1.0},
+            {"account": "B", "slot_type": "", "views": 500, "relative_lift": 1.0},
+        ]
+        metrics = evaluate_predictions(
+            records, [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 10.0],
+            bootstrap_iterations=20,
+        )
+        self.assertEqual(metrics["same_slot_pairwise_comparisons"], 3)
+        self.assertEqual(metrics["slot_pairwise_accuracy"]["headline"]["comparisons"], 1)
+        self.assertEqual(metrics["slot_pairwise_accuracy"]["secondary"]["comparisons"], 1)
+        self.assertEqual(metrics["slot_pairwise_accuracy"]["single"]["comparisons"], 1)
+        self.assertEqual(metrics["within_account_pairwise_accuracy"], 1.0)
+
+    def test_slot_aware_false_keeps_legacy_account_pairing(self):
+        records = [
+            {"account": "A", "slot_type": "headline", "views": 100},
+            {"account": "A", "slot_type": "secondary", "views": 300},
+        ]
+        pairs = _pairwise_differences([{0: 1.0}, {0: 3.0}], records, slot_aware=False)
+        self.assertEqual(len(pairs), 1)
+
+
+class EmbeddingRepresentationTests(unittest.TestCase):
+    def test_embedding_uses_14_structural_and_unit_normalized_semantic_dimensions(self):
+        titles = ["电池材料催化机制", "高效储能结构设计"]
+        embeddings = [[3.0, 4.0] + [0.0] * 510, [0.0, 1.0] + [0.0] * 510]
+        vectorizer = _fit_vectorizer(titles, embedding_dimensions=512, include_ngrams=False)
+        self.assertEqual(len(vectorizer["feature_names"]), 14 + 512)
+        self.assertFalse(any(name.startswith("ngram:") for name in vectorizer["feature_names"]))
+        matrix = _transform_titles(titles, vectorizer, embeddings)
+        self.assertAlmostEqual(matrix[0][14], 0.6)
+        self.assertAlmostEqual(matrix[0][15], 0.8)
+        self.assertAlmostEqual(
+            math.sqrt(sum(matrix[0][index] ** 2 for index in range(14, 526))),
+            1.0,
+        )
+
+    def test_ridge_alpha_is_selected_from_regularization_candidates(self):
+        records = [
+            {"account": account, "slot_type": "headline"}
+            for account in ("A", "B", "C", "D")
+            for _ in range(2)
+        ]
+        matrix = [{0: float(i), 1: float(i % 3)} for i in range(len(records))]
+        targets = [float(i % 5) for i in range(len(records))]
+        self.assertIn(_select_ridge_alpha(matrix, targets, records), (10.0, 100.0, 1000.0, 10000.0))
+
+    def test_missing_modules_json_builds_explicit_cls_pooling(self):
+        class FakeTransformer:
+            def __init__(self, model_path):
+                self.model_path = model_path
+            def get_word_embedding_dimension(self):
+                return 768
+
+        class FakePooling:
+            def __init__(self, dimension, **kwargs):
+                self.dimension = dimension
+                self.kwargs = kwargs
+
+        fake_package = types.ModuleType("sentence_transformers")
+        fake_package.models = types.SimpleNamespace(
+            Transformer=FakeTransformer,
+            Pooling=FakePooling,
+        )
+        fake_package.SentenceTransformer = lambda modules=None: types.SimpleNamespace(modules=modules)
+
+        with tempfile.TemporaryDirectory() as model_dir:
+            with patch.dict(sys.modules, {"sentence_transformers": fake_package}):
+                encoder, model_name, error = _load_embedding_encoder(model_dir)
+        self.assertIsNone(error)
+        self.assertEqual(model_name, model_dir)
+        self.assertEqual(len(encoder.modules), 2)
+        self.assertTrue(encoder.modules[1].kwargs["pooling_mode_cls_token"])
+        self.assertFalse(encoder.modules[1].kwargs["pooling_mode_mean_tokens"])
+
 
 
 if __name__ == "__main__":
