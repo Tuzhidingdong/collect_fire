@@ -1845,8 +1845,6 @@ class WeChatAppExWindowLifecycleTests(unittest.TestCase):
         self.assertNotIn(300, result["closed_hwnds"])
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class DeepScrollProfileRegressionTests(unittest.TestCase):
@@ -2027,3 +2025,19 @@ class DeepScrollProfileRegressionTests(unittest.TestCase):
         self.assertEqual(batch.target_cards, 80)
         self.assertEqual(batch.scroll_delay, 1.7)
         self.assertEqual(batch.scroll_method, "end")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_state = Path(tmp) / "isolated_batch_state.json"
+            cli._write_profile_batch_state(
+                {"version": 1, "accounts": {"Candidate A": {"status": "completed"}}},
+                custom_state,
+            )
+            loaded = cli._load_profile_batch_state(custom_state)
+            self.assertEqual(
+                loaded["accounts"]["Candidate A"]["status"],
+                "completed",
+            )
+
+if __name__ == "__main__":
+    unittest.main()
+
