@@ -1845,5 +1845,199 @@ class WeChatAppExWindowLifecycleTests(unittest.TestCase):
         self.assertNotIn(300, result["closed_hwnds"])
 
 
+
+
+class DeepScrollProfileRegressionTests(unittest.TestCase):
+    def _collect(self, card_rounds, **kwargs):
+        window = _FakeControl(name="browser")
+        round_index = {"value": 0}
+
+        def article_cards(_hwnd):
+            index = round_index["value"]
+            round_index["value"] += 1
+            rows = card_rounds[min(index, len(card_rounds) - 1)]
+            return [
+                (f"{title} 阅读 10", "", "js_article_card")
+                for title in rows
+            ]
+
+        with (
+            patch("collectfire.wechat_profile._article_window", return_value=window),
+            patch("collectfire.wechat_profile.snapshot_browser_tab_count", return_value=1),
+            patch("collectfire.wechat_profile.snapshot_wechatappex_hwnds", return_value={100}),
+            patch("collectfire.wechat_profile.detect_profile_safety_prompt", return_value=""),
+            patch("collectfire.wechat_profile.submit_account_search", return_value=True),
+            patch("collectfire.wechat_profile.open_account_profile", return_value="opened"),
+            patch("collectfire.wechat_profile.open_articles_tab", return_value=True),
+            patch("collectfire.wechat_profile.wait_for_cards", return_value=True),
+            patch("collectfire.wechat_profile._article_cards", side_effect=article_cards),
+            patch(
+                "collectfire.wechat_profile._close_new_wechatappex_windows",
+                return_value={"closed_hwnds": [], "errors": []},
+            ),
+            patch(
+                "collectfire.wechat_profile._close_extra_browser_tabs",
+                return_value={
+                    "baseline_tabs": 1, "closed_tabs": 0,
+                    "remaining_tabs": 1, "errors": [],
+                },
+            ),
+            patch("collectfire.wechat_profile.scroll_profile") as scroll,
+        ):
+            result = collect_account_profile(
+                100,
+                "Example Account",
+                db_path=None,
+                state_path=None,
+                minimize_on_finish=False,
+                **kwargs,
+            )
+        return result, scroll
+
+    def test_foreground_end_clicks_article_content_and_sends_end_key(self):
+        card = _FakeControl(
+            name="Article A 阅读 10",
+            class_name="js_article_card",
+            control_type="ButtonControl",
+            rect=_FakeRect(100, 220, 800, 360),
+        )
+        document = _FakeControl(
+            class_name="DocumentControl",
+            control_type="DocumentControl",
+            children=[card],
+            rect=_FakeRect(50, 100, 950, 700),
+        )
+        window = _FakeControl(
+            name="browser",
+            children=[document],
+            rect=_FakeRect(0, 0, 1000, 720),
+        )
+        events = []
+
+        class FakeAuto:
+            def SetCursorPos(self, x, y):
+                events.append(("cursor", x, y))
+
+            def Click(self, x, y):
+                events.append(("click", x, y))
+
+            def SendKeys(self, keys):
+                events.append(("keys", keys))
+
+        auto = FakeAuto()
+        window.SetActive = lambda: events.append(("activate",))
+        with (
+            patch("collectfire.wechat_profile._require_uia", return_value=auto),
+            patch("collectfire.wechat_profile.time.sleep") as sleep,
+        ):
+            self.assertTrue(_scroll_container(
+                window,
+                background=False,
+                times=1,
+                scroll_method="end",
+                scroll_delay=1.25,
+            ))
+
+        clicks = [event for event in events if event[0] == "click"]
+        self.assertEqual(len(clicks), 1)
+        _, x, y = clicks[0]
+        self.assertGreaterEqual(x, 50)
+        self.assertGreaterEqual(y, 100)
+        self.assertFalse(100 <= x <= 800 and 220 <= y <= 360)
+        self.assertIn(("keys", "{End}"), events)
+        sleep.assert_called_once_with(1.25)
+        self.assertNotIn("cursor", [event[0] for event in events])
+
+    def test_end_without_growth_triggers_one_six_step_wheel_fallback(self):
+        result, scroll = self._collect(
+            [["Article A"], ["Article A"], ["Article A", "Article B"]],
+            max_scrolls=3,
+            stable_limit=3,
+            scroll_method="end",
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(len(result.cards), 2)
+        self.assertEqual(
+            [
+                (call.args[1], call.kwargs["scroll_method"])
+                for call in scroll.call_args_list
+            ],
+            [(2, "end"), (6, "wheel"), (2, "end")],
+        )
+        self.assertEqual(scroll.call_args_list[1].kwargs["scroll_delay"], 1.5)
+
+    def test_stable_limit_controls_early_stop(self):
+        result, scroll = self._collect(
+            [["Article A"], ["Article A"], ["Article A"]],
+            max_scrolls=8,
+            stable_limit=1,
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(len(result.cards), 1)
+        self.assertEqual(scroll.call_count, 1)
+
+    def test_target_cards_stops_at_exact_unique_card_limit(self):
+        result, scroll = self._collect(
+            [["Article A", "Article B", "Article C"]],
+            max_scrolls=8,
+            target_cards=2,
+        )
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(
+            [card["title"] for card in result.cards],
+            ["Article A", "Article B"],
+        )
+        scroll.assert_not_called()
+
+    def test_profile_cli_exposes_deep_scroll_and_custom_batch_paths(self):
+        cli_path = (
+            Path(__file__).resolve().parents[1]
+            / ".agents" / "skills" / "collect-fire" / "scripts" / "collectfire_cli.py"
+        )
+        spec = importlib.util.spec_from_file_location(
+            "collectfire_cli_deep_scroll_tests", cli_path
+        )
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load CLI module from {cli_path}")
+        cli = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli)
+        parser = cli.build_parser()
+
+        single = parser.parse_args([
+            "profile-collect", "--hwnd", "123", "--account", "Example Account",
+            "--stable-limit", "4", "--target-cards", "100",
+            "--scroll-delay", "1.8", "--scroll-method", "wheel",
+        ])
+        self.assertEqual(single.stable_limit, 4)
+        self.assertEqual(single.target_cards, 100)
+        self.assertEqual(single.scroll_delay, 1.8)
+        self.assertEqual(single.scroll_method, "wheel")
+
+        batch = parser.parse_args([
+            "profile-batch", "--accounts", "data/candidates.csv",
+            "--state-file", "data/candidate_state.json",
+            "--stable-limit", "5", "--target-cards", "80",
+            "--scroll-delay", "1.7", "--scroll-method", "end",
+        ])
+        self.assertEqual(batch.accounts, Path("data/candidates.csv"))
+        self.assertEqual(batch.state_file, Path("data/candidate_state.json"))
+        self.assertEqual(batch.stable_limit, 5)
+        self.assertEqual(batch.target_cards, 80)
+        self.assertEqual(batch.scroll_delay, 1.7)
+        self.assertEqual(batch.scroll_method, "end")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_state = Path(tmp) / "isolated_batch_state.json"
+            cli._write_profile_batch_state(
+                {"version": 1, "accounts": {"Candidate A": {"status": "completed"}}},
+                custom_state,
+            )
+            loaded = cli._load_profile_batch_state(custom_state)
+            self.assertEqual(
+                loaded["accounts"]["Candidate A"]["status"],
+                "completed",
+            )
+
 if __name__ == "__main__":
     unittest.main()
+
