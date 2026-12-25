@@ -16,7 +16,7 @@ try:
 except Exception:  # NumPy is an optional acceleration only.
     _np = None
 
-MODEL_VERSION = 2
+MODEL_VERSION = 3
 DEFAULT_FOLDS = 5
 MIN_ACCOUNT_SAMPLES = 3
 MIN_ELAPSED_HOURS = 24.0
@@ -27,6 +27,8 @@ RIDGE_SELECTION_ITERATIONS = 30
 RIDGE_ITERATIONS = 55
 PAIRWISE_ALPHA = 0.08
 PAIRWISE_ITERATIONS = 120
+PAIRWISE_MAX_PAIRS_PER_GROUP = 200
+PAIRWISE_SAMPLE_SEED = 42
 BOOTSTRAP_ITERATIONS = 1000
 INTEGRATION_PAIRWISE_THRESHOLD = 0.58
 INTEGRATION_CI_LOWER_THRESHOLD = 0.50
@@ -111,10 +113,11 @@ def _latest_article_metrics(conn) -> tuple[dict[str, dict[str, Any]], dict[str, 
     columns = {row[1] for row in conn.execute("PRAGMA table_info(articles)").fetchall()}
     slot_expr = "a.slot_type" if "slot_type" in columns else "'' AS slot_type"
     position_expr = "a.slot_position" if "slot_position" in columns else "NULL AS slot_position"
+    publish_expr = "a.publish_time" if "publish_time" in columns else "'' AS publish_time"
     rows = conn.execute(
         f"""
         SELECT a.article_id, a.account, a.title, a.category,
-               {slot_expr}, {position_expr},
+               {slot_expr}, {position_expr}, {publish_expr},
                m.observation_id, m.captured_at, m.elapsed_hours,
                m.metric, m.value, m.availability_status
         FROM articles AS a
@@ -140,6 +143,7 @@ def _latest_article_metrics(conn) -> tuple[dict[str, dict[str, Any]], dict[str, 
                 "category": str(row.get("category") or "").strip(),
                 "slot_type": str(row.get("slot_type") or "").strip(),
                 "slot_position": row.get("slot_position"),
+                "publish_time": str(row.get("publish_time") or "").strip(),
             }
         elif key < current[0]:
             continue
@@ -226,6 +230,36 @@ def build_training_dataset(conn, *, slot_aware: bool = True) -> dict[str, Any]:
             "captured_at": str(views_row.get("captured_at") or ""),
             "log_views": math.log1p(views),
         })
+
+    # A secondary article published on a day with one or more headline articles
+    # is measured against that account's same-day headline median.  The target is
+    # metadata only: it is never passed to the title feature transformer.
+    headlines_by_account_day: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for item in eligible:
+        if str(item.get("slot_type") or "").strip().casefold() != "headline":
+            continue
+        publish_day = str(item.get("publish_time") or "")[:10]
+        if publish_day:
+            headlines_by_account_day[(str(item["account"]), publish_day)].append(int(item["views"]))
+    for item in eligible:
+        if str(item.get("slot_type") or "").strip().casefold() != "secondary":
+            item["same_day_headline_median_views"] = None
+            item["secondary_retention_lift"] = None
+            item["secondary_day_group"] = ""
+            continue
+        publish_day = str(item.get("publish_time") or "")[:10]
+        same_day_headlines = headlines_by_account_day.get((str(item["account"]), publish_day), [])
+        if publish_day and same_day_headlines:
+            headline_median = float(statistics.median(same_day_headlines))
+            item["same_day_headline_median_views"] = headline_median
+            item["secondary_retention_lift"] = (
+                math.log1p(int(item["views"])) - math.log1p(headline_median)
+            )
+            item["secondary_day_group"] = "same_day"
+        else:
+            item["same_day_headline_median_views"] = None
+            item["secondary_retention_lift"] = None
+            item["secondary_day_group"] = "cross_day"
 
     by_account: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for record in eligible:
@@ -608,8 +642,28 @@ def _eligible_pair_indices(
     records: Sequence[dict[str, Any]],
     *,
     slot_aware: bool = True,
+    max_pairs_per_group: int | None = None,
+    seed: int = PAIRWISE_SAMPLE_SEED,
 ):
-    for (account, slot), indices in _pairwise_group_indices(records, slot_aware=slot_aware).items():
+    """Yield eligible within-account pairs, optionally using deterministic reservoir sampling.
+
+    The cap is applied independently to each account/slot group.  Reservoir
+    sampling bounds memory at the configured cap while retaining a uniform,
+    reproducible sample without materializing every quadratic pair.
+    """
+    if max_pairs_per_group is not None and max_pairs_per_group < 0:
+        raise ValueError("max_pairs_per_group must be >= 0 or None")
+
+    for (account, slot), indices in _pairwise_group_indices(
+        records, slot_aware=slot_aware,
+    ).items():
+        if max_pairs_per_group is None:
+            selected = None
+        else:
+            selected = []
+            rng = random.Random(f"{seed}:{account}:{slot}")
+            eligible_seen = 0
+
         for left_pos, left_index in enumerate(indices):
             for right_index in indices[left_pos + 1:]:
                 left_views = int(records[left_index].get("views") or 0)
@@ -622,7 +676,20 @@ def _eligible_pair_indices(
                     (left_index, right_index) if left_views > right_views
                     else (right_index, left_index)
                 )
-                yield account, slot, high, low
+                pair = (account, slot, high, low)
+                if selected is None:
+                    yield pair
+                    continue
+                eligible_seen += 1
+                if len(selected) < max_pairs_per_group:
+                    selected.append(pair)
+                elif max_pairs_per_group:
+                    replacement = rng.randrange(eligible_seen)
+                    if replacement < max_pairs_per_group:
+                        selected[replacement] = pair
+
+        if selected:
+            yield from sorted(selected, key=lambda item: (item[2], item[3]))
 
 
 def _pairwise_differences(
@@ -630,9 +697,16 @@ def _pairwise_differences(
     records: Sequence[dict[str, Any]],
     *,
     slot_aware: bool = True,
+    max_pairs_per_group: int | None = None,
+    seed: int = PAIRWISE_SAMPLE_SEED,
 ) -> list[dict[int, float]]:
     pairs: list[dict[int, float]] = []
-    for _, _, high, low in _eligible_pair_indices(records, slot_aware=slot_aware):
+    for _, _, high, low in _eligible_pair_indices(
+        records,
+        slot_aware=slot_aware,
+        max_pairs_per_group=max_pairs_per_group,
+        seed=seed,
+    ):
         high_row, low_row = matrix[high], matrix[low]
         diff: dict[int, float] = {}
         for feature_index in set(high_row).union(low_row):
@@ -651,14 +725,63 @@ def _fit_pairwise(
     alpha: float = PAIRWISE_ALPHA,
     iterations: int = PAIRWISE_ITERATIONS,
     slot_aware: bool = True,
+    max_pairs_per_group: int | None = PAIRWISE_MAX_PAIRS_PER_GROUP,
+    seed: int = PAIRWISE_SAMPLE_SEED,
 ) -> dict[str, Any]:
-    """Fit a pairwise logistic ranker on eligible within-slot comparisons."""
-    pairs = _pairwise_differences(matrix, records, slot_aware=slot_aware)
+    """Fit a pairwise logistic ranker using bounded, reproducible group samples."""
+    pairs = _pairwise_differences(
+        matrix,
+        records,
+        slot_aware=slot_aware,
+        max_pairs_per_group=max_pairs_per_group,
+        seed=seed,
+    )
     feature_count = max((max(row.keys(), default=-1) for row in matrix), default=-1) + 1
     weights = [0.0] * feature_count
     if not pairs:
-        return {"intercept": 0.0, "coefficients": weights, "alpha": alpha, "training_pairs": 0}
+        return {
+            "intercept": 0.0,
+            "coefficients": weights,
+            "alpha": alpha,
+            "training_pairs": 0,
+            "max_pairs_per_group": max_pairs_per_group,
+        }
     pair_count = float(len(pairs))
+
+    # The original objective is mean pairwise logistic loss plus the same
+    # alpha-scaled L2 term, with the complete gradient divided by pair_count.
+    # Keep clipping semantics identical at +/-30 to avoid exp overflow.
+    if _np is not None:
+        try:
+            dense_pairs = _np.zeros((len(pairs), feature_count), dtype=float)
+            for row_index, diff in enumerate(pairs):
+                for feature_index, value in diff.items():
+                    dense_pairs[row_index, feature_index] = float(value)
+            vector_weights = _np.zeros(feature_count, dtype=float)
+            for iteration in range(iterations):
+                margins = dense_pairs @ vector_weights
+                factors = _np.empty_like(margins)
+                factors[margins > 30.0] = 0.0
+                factors[margins < -30.0] = -1.0
+                middle = (margins >= -30.0) & (margins <= 30.0)
+                factors[middle] = -1.0 / (1.0 + _np.exp(margins[middle]))
+                gradient = float(alpha) * vector_weights + factors @ dense_pairs
+                step = 0.35 / math.sqrt(1.0 + iteration / 8.0)
+                vector_weights -= step * gradient / pair_count
+            weights = [float(value) for value in vector_weights.tolist()]
+            return {
+                "intercept": 0.0,
+                "coefficients": weights,
+                "alpha": alpha,
+                "training_pairs": len(pairs),
+                "max_pairs_per_group": max_pairs_per_group,
+                "sampling_seed": seed,
+                "solver": "numpy_vectorized",
+            }
+        except Exception:
+            # Keep NumPy optional and preserve the portable reference solver.
+            weights = [0.0] * feature_count
+
     for iteration in range(iterations):
         gradient = [alpha * value for value in weights]
         for diff in pairs:
@@ -679,6 +802,9 @@ def _fit_pairwise(
         "coefficients": weights,
         "alpha": alpha,
         "training_pairs": len(pairs),
+        "max_pairs_per_group": max_pairs_per_group,
+        "sampling_seed": seed,
+        "solver": "python",
     }
 
 
@@ -721,12 +847,23 @@ def _account_pairwise_accuracies(
     predictions: Sequence[float],
     *,
     slot_aware: bool = True,
+    target_key: str = "views",
+    max_pairs_per_group: int | None = None,
 ) -> tuple[dict[str, float], int]:
-    """Return account-balanced accuracy over eligible within-slot pairs."""
+    """Return account-balanced accuracy over eligible pairs ordered by target_key."""
     account_correct: dict[str, float] = defaultdict(float)
     account_compared: dict[str, int] = defaultdict(int)
     total = 0
-    for account, _, high, low in _eligible_pair_indices(records, slot_aware=slot_aware):
+    for account, _, first, second in _eligible_pair_indices(
+        records,
+        slot_aware=slot_aware,
+        max_pairs_per_group=max_pairs_per_group,
+    ):
+        first_target = records[first].get(target_key)
+        second_target = records[second].get(target_key)
+        if first_target is None or second_target is None or float(first_target) == float(second_target):
+            continue
+        high, low = (first, second) if float(first_target) > float(second_target) else (second, first)
         delta = float(predictions[high]) - float(predictions[low])
         account_correct[account] += 1.0 if delta > 1e-12 else (0.5 if abs(delta) <= 1e-12 else 0.0)
         account_compared[account] += 1
@@ -741,6 +878,8 @@ def _account_pairwise_accuracies(
 def _slot_pairwise_metrics(
     records: Sequence[dict[str, Any]],
     predictions: Sequence[float],
+    *,
+    target_key: str = "views",
 ) -> dict[str, Any]:
     """Report same-slot pair counts and accuracy for the supported slot types."""
     result: dict[str, Any] = {}
@@ -751,7 +890,14 @@ def _slot_pairwise_metrics(
         for account, pair_slot, high, low in _eligible_pair_indices(records, slot_aware=True):
             if pair_slot != slot:
                 continue
-            delta = float(predictions[high]) - float(predictions[low])
+            left_target = records[high].get(target_key)
+            right_target = records[low].get(target_key)
+            if left_target is None or right_target is None or float(left_target) == float(right_target):
+                continue
+            actual_high, actual_low = (
+                (high, low) if float(left_target) > float(right_target) else (low, high)
+            )
+            delta = float(predictions[actual_high]) - float(predictions[actual_low])
             correct += 1.0 if delta > 1e-12 else (0.5 if abs(delta) <= 1e-12 else 0.0)
             comparisons += 1
             accounts.add(account)
@@ -815,11 +961,14 @@ def evaluate_predictions(
     *,
     bootstrap_iterations: int = BOOTSTRAP_ITERATIONS,
     slot_aware: bool = True,
+    target_key: str = "relative_lift",
 ) -> dict[str, Any]:
     if len(records) != len(predictions):
         raise ValueError("predictions must align with records")
+    if any(record.get(target_key) is None for record in records):
+        raise ValueError(f"evaluation records must contain target {target_key!r}")
     overall = spearman_rho(
-        [float(record["relative_lift"]) for record in records],
+        [float(record[target_key]) for record in records],
         [float(value) for value in predictions],
     )
     by_account: dict[str, list[int]] = defaultdict(list)
@@ -829,18 +978,18 @@ def evaluate_predictions(
     account_rhos = []
     for account_indices in by_account.values():
         rho = spearman_rho(
-            [float(records[i]["relative_lift"]) for i in account_indices],
+            [float(records[i][target_key]) for i in account_indices],
             [float(predictions[i]) for i in account_indices],
         )
         if rho is not None:
             account_rhos.append(rho)
 
     account_pairwise, pairwise_total = _account_pairwise_accuracies(
-        records, predictions, slot_aware=slot_aware,
+        records, predictions, slot_aware=slot_aware, target_key=target_key,
     )
     pairwise_mean = statistics.fmean(account_pairwise.values()) if account_pairwise else None
     ci = _bootstrap_pairwise_ci(account_pairwise, iterations=bootstrap_iterations)
-    slots = _slot_pairwise_metrics(records, predictions)
+    slots = _slot_pairwise_metrics(records, predictions, target_key=target_key)
     return {
         "overall_spearman_rho": round(overall, 6) if overall is not None else None,
         "mean_within_account_spearman_rho": (
