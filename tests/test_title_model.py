@@ -23,9 +23,12 @@ from collectfire.models import (  # noqa: E402
     MetricReading,
     ObservationBatch,
 )
+from collectfire import title_model as title_model_module  # noqa: E402
 from collectfire.title_model import (  # noqa: E402
     _account_pairwise_accuracies,
     _char_ngrams,
+    _eligible_pair_indices,
+    _fit_pairwise,
     _fit_vectorizer,
     _load_embedding_encoder,
     _pairwise_differences,
@@ -34,7 +37,9 @@ from collectfire.title_model import (  # noqa: E402
     build_training_dataset,
     evaluate_predictions,
     group_kfold_splits,
+    score_titles,
     structural_features,
+    train_title_model,
 )
 
 
@@ -479,6 +484,225 @@ class EmbeddingRepresentationTests(unittest.TestCase):
         self.assertTrue(encoder.modules[1].kwargs["pooling_mode_cls_token"])
         self.assertFalse(encoder.modules[1].kwargs["pooling_mode_mean_tokens"])
 
+
+
+
+
+class VectorizedPairwiseTrainingTests(unittest.TestCase):
+    def _samples(self):
+        records = [
+            {"account": "A", "slot_type": "headline", "views": 100},
+            {"account": "A", "slot_type": "headline", "views": 250},
+            {"account": "A", "slot_type": "headline", "views": 700},
+            {"account": "B", "slot_type": "secondary", "views": 80},
+            {"account": "B", "slot_type": "secondary", "views": 240},
+            {"account": "B", "slot_type": "secondary", "views": 600},
+        ]
+        matrix = [
+            {0: float(index) / 3.0, 1: float(index % 2), 2: float(index * index) / 10.0}
+            for index in range(len(records))
+        ]
+        return matrix, records
+
+    def test_numpy_vectorized_and_python_pairwise_solvers_match(self):
+        if title_model_module._np is None:
+            self.skipTest("NumPy is not installed")
+        numpy_module = title_model_module._np
+        matrix, records = self._samples()
+        with patch.object(title_model_module, "_np", None):
+            python_model = _fit_pairwise(
+                matrix, records, iterations=35, max_pairs_per_group=None,
+            )
+        with patch.object(title_model_module, "_np", numpy_module):
+            numpy_model = _fit_pairwise(
+                matrix, records, iterations=35, max_pairs_per_group=None,
+            )
+        self.assertEqual(numpy_model["solver"], "numpy_vectorized")
+        self.assertEqual(python_model["training_pairs"], numpy_model["training_pairs"])
+        for expected, actual in zip(
+            python_model["coefficients"], numpy_model["coefficients"],
+        ):
+            self.assertAlmostEqual(expected, actual, places=9)
+
+    def test_pair_cap_is_per_group_and_sampling_is_deterministic(self):
+        records = [
+            {"account": "large", "slot_type": "single", "views": 2 ** index}
+            for index in range(9)
+        ]
+        sampled_a = list(_eligible_pair_indices(
+            records, max_pairs_per_group=7, seed=123,
+        ))
+        sampled_b = list(_eligible_pair_indices(
+            records, max_pairs_per_group=7, seed=123,
+        ))
+        all_pairs = list(_eligible_pair_indices(records, max_pairs_per_group=None))
+        self.assertEqual(sampled_a, sampled_b)
+        self.assertEqual(len(sampled_a), 7)
+        self.assertEqual(len(all_pairs), 36)
+        self.assertEqual(
+            _fit_pairwise(
+                [{0: float(index)} for index in range(9)],
+                records,
+                iterations=2,
+                max_pairs_per_group=7,
+                seed=123,
+            )["training_pairs"],
+            7,
+        )
+
+
+class SecondaryRetentionDatasetTests(unittest.TestCase):
+    def test_publish_date_retention_target_and_feature_non_leakage(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            conn = db.connect(Path(temp_dir) / "retention.sqlite3")
+            db.init_schema(conn)
+            try:
+                for account_index in range(5):
+                    account = f"retention-account-{account_index}"
+                    articles = (
+                        ("headline", "headline", "2026-12-20", 1000 + account_index * 100),
+                        ("same-day-secondary", "secondary", "2026-12-20", 200 + account_index * 20),
+                        ("cross-day-secondary", "secondary", "2026-12-21", 300 + account_index * 30),
+                    )
+                    for article_id, slot, publish_day, views in articles:
+                        db.upsert_article(conn, ArticleRecord(
+                            article_id=f"{account}-{article_id}",
+                            account=account,
+                            title=f"{slot} 标题样本 {account_index} {article_id}",
+                            category="催化",
+                            publish_time=publish_day,
+                            slot_type=slot,
+                        ))
+                        db.record_observation(conn, ObservationBatch(
+                            article_id=f"{account}-{article_id}",
+                            captured_at="2026-12-25T12:00:00+08:00",
+                            elapsed_hours=96.0,
+                            readings=[
+                                MetricReading(
+                                    "views", Availability.CAPTURED,
+                                    value=views, source="uia",
+                                ),
+                            ],
+                        ))
+
+                records = build_training_dataset(conn)["records"]
+                by_id = {row["article_id"]: row for row in records}
+                same_day = by_id["retention-account-0-same-day-secondary"]
+                cross_day = by_id["retention-account-0-cross-day-secondary"]
+                self.assertEqual(same_day["publish_time"], "2026-12-20")
+                self.assertAlmostEqual(
+                    same_day["secondary_retention_lift"],
+                    math.log1p(200) - math.log1p(1000),
+                )
+                self.assertEqual(same_day["secondary_day_group"], "same_day")
+                self.assertIsNone(cross_day["secondary_retention_lift"])
+                self.assertEqual(cross_day["secondary_day_group"], "cross_day")
+
+                vectorizer = _fit_vectorizer([row["title"] for row in records])
+                self.assertFalse(any(
+                    "retention" in name or "publish_time" in name
+                    for name in vectorizer["feature_names"]
+                ))
+                transformed = _transform_titles([same_day["title"]], vectorizer)
+                self.assertTrue(transformed)
+                self.assertNotIn("secondary_retention_lift", vectorizer["feature_names"])
+            finally:
+                conn.close()
+
+
+class PerSlotModelRoutingTests(unittest.TestCase):
+    def test_per_slot_models_are_saved_and_slot_aliases_route_independently(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            db_path = root / "per-slot.sqlite3"
+            model_dir = root / "models"
+            conn = db.connect(db_path)
+            db.init_schema(conn)
+            try:
+                for account_index in range(5):
+                    account = f"slot-account-{account_index}"
+                    samples = (
+                        ("headline-day1", "headline", "2026-12-10", 100 * (account_index + 1)),
+                        ("secondary-day1", "secondary", "2026-12-10", 40 * (account_index + 1)),
+                        ("headline-day2", "headline", "2026-12-11", 250 * (account_index + 1)),
+                        ("secondary-day2", "secondary", "2026-12-11", 90 * (account_index + 1)),
+                        ("single-day1", "single", "2026-12-12", 30 * (account_index + 1)),
+                        ("single-day2", "single", "2026-12-13", 110 * (account_index + 1)),
+                    )
+                    for suffix, slot, publish_day, views in samples:
+                        article_id = f"{account}-{suffix}"
+                        db.upsert_article(conn, ArticleRecord(
+                            article_id=article_id,
+                            account=account,
+                            title=f"{slot} 催化标题设计 {account_index} {suffix}",
+                            category="催化",
+                            publish_time=publish_day,
+                            slot_type=slot,
+                        ))
+                        db.record_observation(conn, ObservationBatch(
+                            article_id=article_id,
+                            captured_at="2026-12-25T12:00:00+08:00",
+                            elapsed_hours=120.0,
+                            readings=[
+                                MetricReading(
+                                    "views", Availability.CAPTURED,
+                                    value=views, source="uia",
+                                ),
+                                MetricReading(
+                                    "likes", Availability.CAPTURED,
+                                    value=max(1, views // 20), source="uia",
+                                ),
+                            ],
+                        ))
+
+                trained = train_title_model(conn, model_dir)
+                self.assertEqual(trained["status"], "completed")
+            finally:
+                conn.close()
+
+            model_payload = json.loads(
+                (model_dir / "title_model.json").read_text(encoding="utf-8")
+            )
+            metrics_payload = json.loads(
+                (model_dir / "metrics.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                set(model_payload["per_slot_models"]),
+                {"headline", "secondary", "single"},
+            )
+            self.assertEqual(
+                set(metrics_payload["per_slot_cv"]),
+                {"headline", "secondary", "single"},
+            )
+            self.assertEqual(
+                model_payload["per_slot_models"]["secondary"]["training_target"],
+                "secondary_retention_lift",
+            )
+            for slot in ("headline", "secondary", "single"):
+                slot_metrics = metrics_payload["per_slot_cv"][slot]
+                self.assertIn("same_slot_pairwise_mean", slot_metrics)
+                self.assertIn("same_slot_pairwise_ci_95", slot_metrics)
+                self.assertIn("same_account_spearman_rho", slot_metrics)
+                self.assertIn("ready_for_integration", slot_metrics)
+
+            routed = score_titles(
+                model_dir,
+                ["催化剂结构设计：关键机制"],
+                slot="slot2",
+            )
+            self.assertEqual(routed["scoring_scope"], "per_slot:secondary")
+            headline = score_titles(
+                model_dir, ["催化剂结构设计：关键机制"], slot="headline",
+            )
+            self.assertEqual(headline["scoring_scope"], "per_slot:headline")
+            single = score_titles(
+                model_dir, ["催化剂结构设计：关键机制"], slot="single",
+            )
+            self.assertEqual(single["scoring_scope"], "per_slot:single")
+            fallback = score_titles(
+                model_dir, ["催化剂结构设计：关键机制"], slot="slot9",
+            )
+            self.assertEqual(fallback["scoring_scope"], "global_fallback")
 
 
 if __name__ == "__main__":
