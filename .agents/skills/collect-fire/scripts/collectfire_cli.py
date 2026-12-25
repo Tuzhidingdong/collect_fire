@@ -571,7 +571,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("score-titles")
     p.add_argument("--model-dir", type=Path, required=True)
-    p.add_argument("--slot", required=True)
+    p.add_argument("--slot", required=True, help="slot1/headline, slot2/slot3/secondary, or single")
     p.add_argument("--category", default="")
     p.add_argument("--candidate", action="append", required=True)
     p.set_defaults(func=cmd_score_titles)
