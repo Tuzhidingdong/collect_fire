@@ -16,7 +16,7 @@ try:
 except Exception:  # NumPy is an optional acceleration only.
     _np = None
 
-MODEL_VERSION = 2
+MODEL_VERSION = 3
 DEFAULT_FOLDS = 5
 MIN_ACCOUNT_SAMPLES = 3
 MIN_ELAPSED_HOURS = 24.0
@@ -27,6 +27,8 @@ RIDGE_SELECTION_ITERATIONS = 30
 RIDGE_ITERATIONS = 55
 PAIRWISE_ALPHA = 0.08
 PAIRWISE_ITERATIONS = 120
+PAIRWISE_MAX_PAIRS_PER_GROUP = 200
+PAIRWISE_SAMPLE_SEED = 42
 BOOTSTRAP_ITERATIONS = 1000
 INTEGRATION_PAIRWISE_THRESHOLD = 0.58
 INTEGRATION_CI_LOWER_THRESHOLD = 0.50
@@ -111,10 +113,11 @@ def _latest_article_metrics(conn) -> tuple[dict[str, dict[str, Any]], dict[str, 
     columns = {row[1] for row in conn.execute("PRAGMA table_info(articles)").fetchall()}
     slot_expr = "a.slot_type" if "slot_type" in columns else "'' AS slot_type"
     position_expr = "a.slot_position" if "slot_position" in columns else "NULL AS slot_position"
+    publish_expr = "a.publish_time" if "publish_time" in columns else "'' AS publish_time"
     rows = conn.execute(
         f"""
         SELECT a.article_id, a.account, a.title, a.category,
-               {slot_expr}, {position_expr},
+               {slot_expr}, {position_expr}, {publish_expr},
                m.observation_id, m.captured_at, m.elapsed_hours,
                m.metric, m.value, m.availability_status
         FROM articles AS a
@@ -140,6 +143,7 @@ def _latest_article_metrics(conn) -> tuple[dict[str, dict[str, Any]], dict[str, 
                 "category": str(row.get("category") or "").strip(),
                 "slot_type": str(row.get("slot_type") or "").strip(),
                 "slot_position": row.get("slot_position"),
+                "publish_time": str(row.get("publish_time") or "").strip(),
             }
         elif key < current[0]:
             continue
@@ -226,6 +230,36 @@ def build_training_dataset(conn, *, slot_aware: bool = True) -> dict[str, Any]:
             "captured_at": str(views_row.get("captured_at") or ""),
             "log_views": math.log1p(views),
         })
+
+    # A secondary article published on a day with one or more headline articles
+    # is measured against that account's same-day headline median.  The target is
+    # metadata only: it is never passed to the title feature transformer.
+    headlines_by_account_day: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for item in eligible:
+        if str(item.get("slot_type") or "").strip().casefold() != "headline":
+            continue
+        publish_day = str(item.get("publish_time") or "")[:10]
+        if publish_day:
+            headlines_by_account_day[(str(item["account"]), publish_day)].append(int(item["views"]))
+    for item in eligible:
+        if str(item.get("slot_type") or "").strip().casefold() != "secondary":
+            item["same_day_headline_median_views"] = None
+            item["secondary_retention_lift"] = None
+            item["secondary_day_group"] = ""
+            continue
+        publish_day = str(item.get("publish_time") or "")[:10]
+        same_day_headlines = headlines_by_account_day.get((str(item["account"]), publish_day), [])
+        if publish_day and same_day_headlines:
+            headline_median = float(statistics.median(same_day_headlines))
+            item["same_day_headline_median_views"] = headline_median
+            item["secondary_retention_lift"] = (
+                math.log1p(int(item["views"])) - math.log1p(headline_median)
+            )
+            item["secondary_day_group"] = "same_day"
+        else:
+            item["same_day_headline_median_views"] = None
+            item["secondary_retention_lift"] = None
+            item["secondary_day_group"] = "cross_day"
 
     by_account: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for record in eligible:
@@ -608,8 +642,28 @@ def _eligible_pair_indices(
     records: Sequence[dict[str, Any]],
     *,
     slot_aware: bool = True,
+    max_pairs_per_group: int | None = None,
+    seed: int = PAIRWISE_SAMPLE_SEED,
 ):
-    for (account, slot), indices in _pairwise_group_indices(records, slot_aware=slot_aware).items():
+    """Yield eligible within-account pairs, optionally using deterministic reservoir sampling.
+
+    The cap is applied independently to each account/slot group.  Reservoir
+    sampling bounds memory at the configured cap while retaining a uniform,
+    reproducible sample without materializing every quadratic pair.
+    """
+    if max_pairs_per_group is not None and max_pairs_per_group < 0:
+        raise ValueError("max_pairs_per_group must be >= 0 or None")
+
+    for (account, slot), indices in _pairwise_group_indices(
+        records, slot_aware=slot_aware,
+    ).items():
+        if max_pairs_per_group is None:
+            selected = None
+        else:
+            selected = []
+            rng = random.Random(f"{seed}:{account}:{slot}")
+            eligible_seen = 0
+
         for left_pos, left_index in enumerate(indices):
             for right_index in indices[left_pos + 1:]:
                 left_views = int(records[left_index].get("views") or 0)
@@ -622,7 +676,20 @@ def _eligible_pair_indices(
                     (left_index, right_index) if left_views > right_views
                     else (right_index, left_index)
                 )
-                yield account, slot, high, low
+                pair = (account, slot, high, low)
+                if selected is None:
+                    yield pair
+                    continue
+                eligible_seen += 1
+                if len(selected) < max_pairs_per_group:
+                    selected.append(pair)
+                elif max_pairs_per_group:
+                    replacement = rng.randrange(eligible_seen)
+                    if replacement < max_pairs_per_group:
+                        selected[replacement] = pair
+
+        if selected:
+            yield from sorted(selected, key=lambda item: (item[2], item[3]))
 
 
 def _pairwise_differences(
@@ -630,9 +697,16 @@ def _pairwise_differences(
     records: Sequence[dict[str, Any]],
     *,
     slot_aware: bool = True,
+    max_pairs_per_group: int | None = None,
+    seed: int = PAIRWISE_SAMPLE_SEED,
 ) -> list[dict[int, float]]:
     pairs: list[dict[int, float]] = []
-    for _, _, high, low in _eligible_pair_indices(records, slot_aware=slot_aware):
+    for _, _, high, low in _eligible_pair_indices(
+        records,
+        slot_aware=slot_aware,
+        max_pairs_per_group=max_pairs_per_group,
+        seed=seed,
+    ):
         high_row, low_row = matrix[high], matrix[low]
         diff: dict[int, float] = {}
         for feature_index in set(high_row).union(low_row):
@@ -651,14 +725,63 @@ def _fit_pairwise(
     alpha: float = PAIRWISE_ALPHA,
     iterations: int = PAIRWISE_ITERATIONS,
     slot_aware: bool = True,
+    max_pairs_per_group: int | None = PAIRWISE_MAX_PAIRS_PER_GROUP,
+    seed: int = PAIRWISE_SAMPLE_SEED,
 ) -> dict[str, Any]:
-    """Fit a pairwise logistic ranker on eligible within-slot comparisons."""
-    pairs = _pairwise_differences(matrix, records, slot_aware=slot_aware)
+    """Fit a pairwise logistic ranker using bounded, reproducible group samples."""
+    pairs = _pairwise_differences(
+        matrix,
+        records,
+        slot_aware=slot_aware,
+        max_pairs_per_group=max_pairs_per_group,
+        seed=seed,
+    )
     feature_count = max((max(row.keys(), default=-1) for row in matrix), default=-1) + 1
     weights = [0.0] * feature_count
     if not pairs:
-        return {"intercept": 0.0, "coefficients": weights, "alpha": alpha, "training_pairs": 0}
+        return {
+            "intercept": 0.0,
+            "coefficients": weights,
+            "alpha": alpha,
+            "training_pairs": 0,
+            "max_pairs_per_group": max_pairs_per_group,
+        }
     pair_count = float(len(pairs))
+
+    # The original objective is mean pairwise logistic loss plus the same
+    # alpha-scaled L2 term, with the complete gradient divided by pair_count.
+    # Keep clipping semantics identical at +/-30 to avoid exp overflow.
+    if _np is not None:
+        try:
+            dense_pairs = _np.zeros((len(pairs), feature_count), dtype=float)
+            for row_index, diff in enumerate(pairs):
+                for feature_index, value in diff.items():
+                    dense_pairs[row_index, feature_index] = float(value)
+            vector_weights = _np.zeros(feature_count, dtype=float)
+            for iteration in range(iterations):
+                margins = dense_pairs @ vector_weights
+                factors = _np.empty_like(margins)
+                factors[margins > 30.0] = 0.0
+                factors[margins < -30.0] = -1.0
+                middle = (margins >= -30.0) & (margins <= 30.0)
+                factors[middle] = -1.0 / (1.0 + _np.exp(margins[middle]))
+                gradient = float(alpha) * vector_weights + factors @ dense_pairs
+                step = 0.35 / math.sqrt(1.0 + iteration / 8.0)
+                vector_weights -= step * gradient / pair_count
+            weights = [float(value) for value in vector_weights.tolist()]
+            return {
+                "intercept": 0.0,
+                "coefficients": weights,
+                "alpha": alpha,
+                "training_pairs": len(pairs),
+                "max_pairs_per_group": max_pairs_per_group,
+                "sampling_seed": seed,
+                "solver": "numpy_vectorized",
+            }
+        except Exception:
+            # Keep NumPy optional and preserve the portable reference solver.
+            weights = [0.0] * feature_count
+
     for iteration in range(iterations):
         gradient = [alpha * value for value in weights]
         for diff in pairs:
@@ -679,6 +802,9 @@ def _fit_pairwise(
         "coefficients": weights,
         "alpha": alpha,
         "training_pairs": len(pairs),
+        "max_pairs_per_group": max_pairs_per_group,
+        "sampling_seed": seed,
+        "solver": "python",
     }
 
 
@@ -721,12 +847,23 @@ def _account_pairwise_accuracies(
     predictions: Sequence[float],
     *,
     slot_aware: bool = True,
+    target_key: str = "views",
+    max_pairs_per_group: int | None = None,
 ) -> tuple[dict[str, float], int]:
-    """Return account-balanced accuracy over eligible within-slot pairs."""
+    """Return account-balanced accuracy over eligible pairs ordered by target_key."""
     account_correct: dict[str, float] = defaultdict(float)
     account_compared: dict[str, int] = defaultdict(int)
     total = 0
-    for account, _, high, low in _eligible_pair_indices(records, slot_aware=slot_aware):
+    for account, _, first, second in _eligible_pair_indices(
+        records,
+        slot_aware=slot_aware,
+        max_pairs_per_group=max_pairs_per_group,
+    ):
+        first_target = records[first].get(target_key)
+        second_target = records[second].get(target_key)
+        if first_target is None or second_target is None or float(first_target) == float(second_target):
+            continue
+        high, low = (first, second) if float(first_target) > float(second_target) else (second, first)
         delta = float(predictions[high]) - float(predictions[low])
         account_correct[account] += 1.0 if delta > 1e-12 else (0.5 if abs(delta) <= 1e-12 else 0.0)
         account_compared[account] += 1
@@ -741,6 +878,8 @@ def _account_pairwise_accuracies(
 def _slot_pairwise_metrics(
     records: Sequence[dict[str, Any]],
     predictions: Sequence[float],
+    *,
+    target_key: str = "views",
 ) -> dict[str, Any]:
     """Report same-slot pair counts and accuracy for the supported slot types."""
     result: dict[str, Any] = {}
@@ -751,7 +890,14 @@ def _slot_pairwise_metrics(
         for account, pair_slot, high, low in _eligible_pair_indices(records, slot_aware=True):
             if pair_slot != slot:
                 continue
-            delta = float(predictions[high]) - float(predictions[low])
+            left_target = records[high].get(target_key)
+            right_target = records[low].get(target_key)
+            if left_target is None or right_target is None or float(left_target) == float(right_target):
+                continue
+            actual_high, actual_low = (
+                (high, low) if float(left_target) > float(right_target) else (low, high)
+            )
+            delta = float(predictions[actual_high]) - float(predictions[actual_low])
             correct += 1.0 if delta > 1e-12 else (0.5 if abs(delta) <= 1e-12 else 0.0)
             comparisons += 1
             accounts.add(account)
@@ -815,11 +961,14 @@ def evaluate_predictions(
     *,
     bootstrap_iterations: int = BOOTSTRAP_ITERATIONS,
     slot_aware: bool = True,
+    target_key: str = "relative_lift",
 ) -> dict[str, Any]:
     if len(records) != len(predictions):
         raise ValueError("predictions must align with records")
+    if any(record.get(target_key) is None for record in records):
+        raise ValueError(f"evaluation records must contain target {target_key!r}")
     overall = spearman_rho(
-        [float(record["relative_lift"]) for record in records],
+        [float(record[target_key]) for record in records],
         [float(value) for value in predictions],
     )
     by_account: dict[str, list[int]] = defaultdict(list)
@@ -829,18 +978,18 @@ def evaluate_predictions(
     account_rhos = []
     for account_indices in by_account.values():
         rho = spearman_rho(
-            [float(records[i]["relative_lift"]) for i in account_indices],
+            [float(records[i][target_key]) for i in account_indices],
             [float(predictions[i]) for i in account_indices],
         )
         if rho is not None:
             account_rhos.append(rho)
 
     account_pairwise, pairwise_total = _account_pairwise_accuracies(
-        records, predictions, slot_aware=slot_aware,
+        records, predictions, slot_aware=slot_aware, target_key=target_key,
     )
     pairwise_mean = statistics.fmean(account_pairwise.values()) if account_pairwise else None
     ci = _bootstrap_pairwise_ci(account_pairwise, iterations=bootstrap_iterations)
-    slots = _slot_pairwise_metrics(records, predictions)
+    slots = _slot_pairwise_metrics(records, predictions, target_key=target_key)
     return {
         "overall_spearman_rho": round(overall, 6) if overall is not None else None,
         "mean_within_account_spearman_rho": (
@@ -898,6 +1047,289 @@ def _write_json(path: Path, payload: Any) -> None:
     temporary.replace(path)
 
 
+
+def _integration_gate(model_metrics: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+    candidates = [
+        (name, model_metrics[name])
+        for name in ("Ridge", "Pairwise")
+        if name in model_metrics
+        and model_metrics[name].get("within_account_pairwise_accuracy") is not None
+    ]
+    best = max(
+        candidates,
+        key=lambda item: (
+            float(item[1]["within_account_pairwise_accuracy"]),
+            float((item[1].get("within_account_pairwise_accuracy_ci_95") or {}).get("lower") or -1.0),
+        ),
+        default=None,
+    )
+    name = best[0] if best else None
+    metrics = best[1] if best else {}
+    mean = metrics.get("within_account_pairwise_accuracy")
+    lower = (metrics.get("within_account_pairwise_accuracy_ci_95") or {}).get("lower")
+    ready = bool(
+        mean is not None
+        and lower is not None
+        and float(mean) >= INTEGRATION_PAIRWISE_THRESHOLD
+        and float(lower) > INTEGRATION_CI_LOWER_THRESHOLD
+    )
+    return ready, {
+        "candidate_models": ["Ridge", "Pairwise"],
+        "model": name,
+        "metric": "mean_same_slot_pairwise_accuracy",
+        "minimum_mean": INTEGRATION_PAIRWISE_THRESHOLD,
+        "minimum_95ci_lower_exclusive": INTEGRATION_CI_LOWER_THRESHOLD,
+        "observed_mean": mean,
+        "observed_95ci_lower": lower,
+        "same_slot_pairwise_comparisons": metrics.get("same_slot_pairwise_comparisons", 0),
+    }
+
+
+def _train_independent_slot(
+    records: Sequence[dict[str, Any]],
+    *,
+    target_key: str,
+    embedding_by_article: dict[str, Sequence[float]] | None,
+    embedding_metadata: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Train and evaluate an independent account-grouped model for one slot."""
+    accounts = {str(row.get("account") or "").strip() for row in records}
+    accounts.discard("")
+    if len(accounts) < DEFAULT_FOLDS:
+        raise ValueError(
+            f"slot {records[0].get('slot_type') if records else ''} needs "
+            f"at least {DEFAULT_FOLDS} independent accounts"
+        )
+    if any(row.get(target_key) is None for row in records):
+        raise ValueError(f"slot records contain missing training target {target_key!r}")
+
+    titles = [str(row.get("title") or "") for row in records]
+    targets = [float(row[target_key]) for row in records]
+    folds = list(group_kfold_splits(records, DEFAULT_FOLDS))
+    predictions: dict[str, list[float | None]] = {
+        "Ridge": [None] * len(records),
+        "Pairwise": [None] * len(records),
+    }
+
+    def rows_embeddings(indices):
+        if embedding_by_article is None:
+            return None
+        return [
+            list(embedding_by_article[str(records[index].get("article_id") or "")])
+            for index in indices
+        ]
+
+    for train_indices, test_indices in folds:
+        train_titles = [titles[index] for index in train_indices]
+        train_embeddings = rows_embeddings(train_indices)
+        test_embeddings = rows_embeddings(test_indices)
+        vectorizer = _fit_vectorizer(
+            train_titles,
+            embedding_dimensions=(len(train_embeddings[0]) if train_embeddings else 0),
+            include_ngrams=(embedding_by_article is None),
+        )
+        train_matrix = _transform_titles(train_titles, vectorizer, train_embeddings)
+        test_matrix = _transform_titles(
+            [titles[index] for index in test_indices], vectorizer, test_embeddings,
+        )
+        train_targets = [targets[index] for index in train_indices]
+        train_records = [records[index] for index in train_indices]
+        ridge_alpha = _select_ridge_alpha(train_matrix, train_targets, train_records)
+        ridge = _fit_ridge(train_matrix, train_targets, alpha=ridge_alpha)
+        pairwise = _fit_pairwise(
+            train_matrix,
+            train_records,
+            slot_aware=True,
+            max_pairs_per_group=PAIRWISE_MAX_PAIRS_PER_GROUP,
+        )
+        for index, value in zip(test_indices, _predict_ridge(test_matrix, ridge)):
+            predictions["Ridge"][index] = value
+        for index, value in zip(test_indices, _predict_ridge(test_matrix, pairwise)):
+            predictions["Pairwise"][index] = value
+
+    model_metrics = {
+        name: _metrics_round(evaluate_predictions(
+            records,
+            [float(value) for value in values],
+            bootstrap_iterations=BOOTSTRAP_ITERATIONS,
+            slot_aware=True,
+            target_key=target_key,
+        ))
+        for name, values in predictions.items()
+        if all(value is not None for value in values)
+    }
+    ready, integration_gate = _integration_gate(model_metrics)
+
+    all_embeddings = rows_embeddings(range(len(records)))
+    final_vectorizer = _fit_vectorizer(
+        titles,
+        embedding_dimensions=(len(all_embeddings[0]) if all_embeddings else 0),
+        include_ngrams=(embedding_by_article is None),
+    )
+    final_matrix = _transform_titles(titles, final_vectorizer, all_embeddings)
+    final_alpha = _select_ridge_alpha(final_matrix, targets, records)
+    final_ridge = _fit_ridge(final_matrix, targets, alpha=final_alpha)
+    final_pairwise = _fit_pairwise(
+        final_matrix,
+        records,
+        slot_aware=True,
+        max_pairs_per_group=PAIRWISE_MAX_PAIRS_PER_GROUP,
+    )
+    like_indices = [
+        index for index, row in enumerate(records)
+        if row.get("like_rate") is not None
+    ]
+    like_model = None
+    if len(like_indices) >= MIN_ACCOUNT_SAMPLES:
+        like_model = _fit_ridge(
+            [final_matrix[index] for index in like_indices],
+            [float(records[index]["like_rate"]) for index in like_indices],
+            alpha=final_alpha,
+        )
+
+    slot_name = str(records[0].get("slot_type") or "").strip().casefold()
+    model_payload = {
+        "model_version": MODEL_VERSION,
+        "slot": slot_name,
+        "model_name": "Ridge",
+        "training_target": target_key,
+        "alpha": final_alpha,
+        "intercept": final_ridge["intercept"],
+        "coefficients": final_ridge["coefficients"],
+        "pairwise_model": final_pairwise,
+        "like_rate_model": like_model,
+        "feature_names": final_vectorizer["feature_names"],
+        "ngram_idf": final_vectorizer["ngram_idf"],
+        "structural_mean": final_vectorizer["structural_mean"],
+        "structural_scale": final_vectorizer["structural_scale"],
+        "embedding": embedding_metadata,
+        "training_samples": len(records),
+        "training_accounts": len(accounts),
+        "slot_aware": True,
+        "ready_for_integration": ready,
+        "integration_gate": integration_gate,
+    }
+    cv_payload = {
+        "target": target_key,
+        "samples": len(records),
+        "accounts": len(accounts),
+        "models": model_metrics,
+        "same_slot_pairwise_mean": (
+            model_metrics.get("Pairwise", {}).get("within_account_pairwise_accuracy")
+        ),
+        "same_slot_pairwise_ci_95": (
+            model_metrics.get("Pairwise", {}).get("within_account_pairwise_accuracy_ci_95")
+        ),
+        "same_account_spearman_rho": (
+            model_metrics.get("Pairwise", {}).get("mean_within_account_spearman_rho")
+        ),
+        "ready_for_integration": ready,
+        "integration_gate": integration_gate,
+    }
+    return model_payload, _metrics_round(cv_payload)
+
+
+def _secondary_cross_day_cv(
+    secondary_records: Sequence[dict[str, Any]],
+    retention_records: Sequence[dict[str, Any]],
+    *,
+    embedding_by_article: dict[str, Sequence[float]] | None,
+) -> dict[str, Any]:
+    """Evaluate a same-day retention model on held-out cross-day secondary titles."""
+    accounts = {
+        str(row.get("account") or "").strip() for row in retention_records
+        if str(row.get("account") or "").strip()
+    }
+    if len(accounts) < DEFAULT_FOLDS:
+        return {
+            "status": "insufficient_same_day_accounts",
+            "target": "secondary_retention_lift",
+            "same_day_accounts": len(accounts),
+            "required_accounts": DEFAULT_FOLDS,
+            "cross_day_models": {},
+        }
+
+    cross_day_predictions: dict[str, dict[str, float]] = {
+        "Ridge": {},
+        "Pairwise": {},
+    }
+    for train_indices, test_indices in group_kfold_splits(retention_records, DEFAULT_FOLDS):
+        train_records = [retention_records[index] for index in train_indices]
+        same_day_test = [retention_records[index] for index in test_indices]
+        held_out_accounts = {str(row.get("account") or "") for row in same_day_test}
+        cross_day_test = [
+            row for row in secondary_records
+            if str(row.get("account") or "") in held_out_accounts
+            and row.get("secondary_day_group") == "cross_day"
+        ]
+        train_titles = [str(row.get("title") or "") for row in train_records]
+        train_embeddings = (
+            [list(embedding_by_article[str(row["article_id"])]) for row in train_records]
+            if embedding_by_article is not None else None
+        )
+        test_rows = same_day_test + cross_day_test
+        test_titles = [str(row.get("title") or "") for row in test_rows]
+        test_embeddings = (
+            [list(embedding_by_article[str(row["article_id"])]) for row in test_rows]
+            if embedding_by_article is not None else None
+        )
+        vectorizer = _fit_vectorizer(
+            train_titles,
+            embedding_dimensions=(len(train_embeddings[0]) if train_embeddings else 0),
+            include_ngrams=(embedding_by_article is None),
+        )
+        train_matrix = _transform_titles(train_titles, vectorizer, train_embeddings)
+        test_matrix = _transform_titles(test_titles, vectorizer, test_embeddings)
+        train_targets = [float(row["secondary_retention_lift"]) for row in train_records]
+        alpha = _select_ridge_alpha(train_matrix, train_targets, train_records)
+        ridge = _fit_ridge(train_matrix, train_targets, alpha=alpha)
+        pairwise = _fit_pairwise(
+            train_matrix,
+            train_records,
+            slot_aware=True,
+            max_pairs_per_group=PAIRWISE_MAX_PAIRS_PER_GROUP,
+        )
+        for name, model in (("Ridge", ridge), ("Pairwise", pairwise)):
+            values = _predict_ridge(test_matrix, model)
+            for row, value in zip(test_rows, values):
+                if row.get("secondary_day_group") == "cross_day":
+                    cross_day_predictions[name][str(row["article_id"])] = float(value)
+
+    cross_day_records = [
+        row for row in secondary_records
+        if row.get("secondary_day_group") == "cross_day"
+        and str(row.get("article_id") or "") in cross_day_predictions["Pairwise"]
+    ]
+    model_metrics = {}
+    for name, values_by_id in cross_day_predictions.items():
+        aligned_records = [
+            row for row in cross_day_records
+            if str(row.get("article_id") or "") in values_by_id
+        ]
+        if not aligned_records:
+            continue
+        model_metrics[name] = _metrics_round(evaluate_predictions(
+            aligned_records,
+            [values_by_id[str(row["article_id"])] for row in aligned_records],
+            bootstrap_iterations=BOOTSTRAP_ITERATIONS,
+            slot_aware=True,
+            target_key="relative_lift",
+        ))
+    return {
+        "status": "completed" if model_metrics else "no_cross_day_samples",
+        "target": "secondary_retention_lift",
+        "same_day_accounts": len(accounts),
+        "cross_day_samples": len(cross_day_records),
+        "cross_day_models": model_metrics,
+        "cross_day_pairwise_accuracy": (
+            model_metrics.get("Pairwise", {}).get("within_account_pairwise_accuracy")
+        ),
+        "cross_day_pairwise_ci_95": (
+            model_metrics.get("Pairwise", {}).get("within_account_pairwise_accuracy_ci_95")
+        ),
+    }
+
+
 def train_title_model(
     conn,
     out_dir: str | Path,
@@ -934,6 +1366,22 @@ def train_title_model(
                 active_embedding_model = None
                 embedding_error = f"embedding encode failed: {type(exc).__name__}: {exc}"
                 encoder = None
+
+    embedding_metadata = {
+        "requested_model": str(embedding_model) if embedding_model else None,
+        "enabled": bool(embeddings is not None),
+        "model": active_embedding_model,
+        "dimensions": len(embeddings[0]) if embeddings else 0,
+        "fallback_reason": embedding_error,
+        "loading_policy": "local_cache_only",
+    }
+    embedding_by_article = (
+        {
+            str(record.get("article_id") or ""): embeddings[index]
+            for index, record in enumerate(records)
+        }
+        if embeddings is not None else None
+    )
 
     cv_predictions: dict[str, list[float | None]] = {
         "Ridge": [None] * len(records),
@@ -991,6 +1439,98 @@ def train_title_model(
             )
         )
 
+    per_slot_models: dict[str, dict[str, Any]] = {}
+    per_slot_cv: dict[str, dict[str, Any]] = {}
+    slot_records_by_name = {
+        slot: [
+            record for record in records
+            if str(record.get("slot_type") or "").strip().casefold() == slot
+        ]
+        for slot in ("headline", "secondary", "single")
+    }
+    for slot, slot_records in slot_records_by_name.items():
+        slot_accounts = {
+            str(record.get("account") or "").strip()
+            for record in slot_records if str(record.get("account") or "").strip()
+        }
+        if len(slot_accounts) < DEFAULT_FOLDS:
+            continue
+
+        training_records = slot_records
+        target_key = "relative_lift"
+        if slot == "secondary":
+            same_day_records = [
+                record for record in slot_records
+                if record.get("secondary_retention_lift") is not None
+            ]
+            same_day_accounts = {
+                str(record.get("account") or "").strip()
+                for record in same_day_records
+                if str(record.get("account") or "").strip()
+            }
+            if len(same_day_accounts) >= DEFAULT_FOLDS:
+                training_records = same_day_records
+                target_key = "secondary_retention_lift"
+
+        independent_model, independent_cv = _train_independent_slot(
+            training_records,
+            target_key=target_key,
+            embedding_by_article=embedding_by_article,
+            embedding_metadata=embedding_metadata,
+        )
+        per_slot_models[slot] = independent_model
+        per_slot_cv[slot] = independent_cv
+
+    secondary_records = slot_records_by_name["secondary"]
+    secondary_retention_records = [
+        record for record in secondary_records
+        if record.get("secondary_retention_lift") is not None
+    ]
+    retention_accounts = {
+        str(record.get("account") or "").strip()
+        for record in secondary_retention_records
+        if str(record.get("account") or "").strip()
+    }
+    if len(retention_accounts) >= DEFAULT_FOLDS:
+        secondary_cv_models = per_slot_cv.get("secondary", {}).get("models", {})
+        same_day_pairwise = secondary_cv_models.get("Pairwise", {})
+        secondary_retention_cv = {
+            "status": "completed",
+            "target": "secondary_retention_lift",
+            "same_day_samples": len(secondary_retention_records),
+            "same_day_accounts": len(retention_accounts),
+            "within_account_spearman_rho": same_day_pairwise.get(
+                "mean_within_account_spearman_rho"
+            ),
+            "same_day_pairwise_accuracy": same_day_pairwise.get(
+                "within_account_pairwise_accuracy"
+            ),
+            "same_day_pairwise_ci_95": same_day_pairwise.get(
+                "within_account_pairwise_accuracy_ci_95"
+            ),
+            "same_day_models": secondary_cv_models,
+            "cross_day": _secondary_cross_day_cv(
+                secondary_records,
+                secondary_retention_records,
+                embedding_by_article=embedding_by_article,
+            ),
+        }
+    else:
+        secondary_retention_cv = {
+            "status": "insufficient_same_day_accounts",
+            "target": "secondary_retention_lift",
+            "same_day_samples": len(secondary_retention_records),
+            "same_day_accounts": len(retention_accounts),
+            "required_accounts": DEFAULT_FOLDS,
+            "within_account_spearman_rho": None,
+            "same_day_pairwise_accuracy": None,
+            "same_day_pairwise_ci_95": _bootstrap_pairwise_ci(
+                {}, iterations=BOOTSTRAP_ITERATIONS,
+            ),
+            "same_day_models": {},
+            "cross_day": {"status": "not_run"},
+        }
+
     final_vectorizer = _fit_vectorizer(
         titles,
         embedding_dimensions=(len(embeddings[0]) if embeddings else 0),
@@ -1039,6 +1579,7 @@ def train_title_model(
         "training_samples": len(records),
         "training_accounts": len(accounts),
         "slot_aware": bool(slot_aware),
+        "per_slot_models": per_slot_models,
         "feature_source": (
             "standardized_14_structural_plus_normalized_sentence_embedding"
             if embeddings is not None
@@ -1101,6 +1642,8 @@ def train_title_model(
             "models": model_metrics,
             "evaluated_models": ["Ridge", "Pairwise"],
             "pairwise_training": "within_account_same_slot_1.5x_views_logistic_ranker",
+            "pairwise_max_pairs_per_account_slot": PAIRWISE_MAX_PAIRS_PER_GROUP,
+            "pairwise_sampling_seed": PAIRWISE_SAMPLE_SEED,
             "pairwise_slot_types": ["headline", "secondary", "single"],
             "bootstrap": {
                 "unit": "account",
@@ -1109,6 +1652,8 @@ def train_title_model(
             },
         },
         "dataset": dataset["stats"],
+        "per_slot_cv": per_slot_cv,
+        "secondary_retention_cv": _metrics_round(secondary_retention_cv),
         "features": {
             "structural_dimensions": len(STRUCTURAL_LABELS),
             "structural_standardization": "fold_train_mean_and_population_std",
@@ -1153,7 +1698,7 @@ def train_title_model(
 def load_title_model(model_dir: str | Path) -> dict[str, Any]:
     path = Path(model_dir) / "title_model.json"
     payload = json.loads(path.read_text(encoding="utf-8"))
-    if payload.get("model_version") not in (1, MODEL_VERSION):
+    if payload.get("model_version") not in (1, 2, MODEL_VERSION):
         raise ValueError(f"unsupported title model version: {payload.get('model_version')}")
     required = ("feature_names", "ngram_idf", "coefficients", "intercept")
     if any(key not in payload for key in required):
@@ -1182,7 +1727,24 @@ def score_titles(
     slot: str = "",
     category: str = "",
 ) -> dict[str, Any]:
-    model = load_title_model(model_dir)
+    global_model = load_title_model(model_dir)
+    requested_slot = str(slot or "").strip().casefold()
+    slot_aliases = {
+        "slot1": "headline",
+        "headline": "headline",
+        "slot2": "secondary",
+        "slot3": "secondary",
+        "secondary": "secondary",
+        "single": "single",
+    }
+    normalized_slot = slot_aliases.get(requested_slot)
+    per_slot_models = global_model.get("per_slot_models") or {}
+    selected_model = (
+        per_slot_models.get(normalized_slot)
+        if normalized_slot and isinstance(per_slot_models, dict) else None
+    )
+    scoring_scope = f"per_slot:{normalized_slot}" if selected_model else "global_fallback"
+    model = selected_model or global_model
     vectorizer = {
         "feature_names": model["feature_names"],
         "ngram_idf": model["ngram_idf"],
@@ -1190,7 +1752,7 @@ def score_titles(
         "structural_scale": model.get("structural_scale", {}),
     }
     titles = [str(title) for title in candidates]
-    embedding_meta = model.get("embedding") or {}
+    embedding_meta = model.get("embedding") or global_model.get("embedding") or {}
     embeddings = None
     embedding_status = "disabled"
     if embedding_meta.get("enabled") and embedding_meta.get("model"):
@@ -1252,6 +1814,7 @@ def score_titles(
         "model": model["model_name"],
         "slot_scoring_policy": policy,
         "embedding_status": embedding_status,
+        "scoring_scope": scoring_scope,
         "candidates": ranked,
     }
 
