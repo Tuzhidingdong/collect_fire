@@ -1367,6 +1367,22 @@ def train_title_model(
                 embedding_error = f"embedding encode failed: {type(exc).__name__}: {exc}"
                 encoder = None
 
+    embedding_metadata = {
+        "requested_model": str(embedding_model) if embedding_model else None,
+        "enabled": bool(embeddings is not None),
+        "model": active_embedding_model,
+        "dimensions": len(embeddings[0]) if embeddings else 0,
+        "fallback_reason": embedding_error,
+        "loading_policy": "local_cache_only",
+    }
+    embedding_by_article = (
+        {
+            str(record.get("article_id") or ""): embeddings[index]
+            for index, record in enumerate(records)
+        }
+        if embeddings is not None else None
+    )
+
     cv_predictions: dict[str, list[float | None]] = {
         "Ridge": [None] * len(records),
         "Pairwise": [None] * len(records),
@@ -1423,6 +1439,98 @@ def train_title_model(
             )
         )
 
+    per_slot_models: dict[str, dict[str, Any]] = {}
+    per_slot_cv: dict[str, dict[str, Any]] = {}
+    slot_records_by_name = {
+        slot: [
+            record for record in records
+            if str(record.get("slot_type") or "").strip().casefold() == slot
+        ]
+        for slot in ("headline", "secondary", "single")
+    }
+    for slot, slot_records in slot_records_by_name.items():
+        slot_accounts = {
+            str(record.get("account") or "").strip()
+            for record in slot_records if str(record.get("account") or "").strip()
+        }
+        if len(slot_accounts) < DEFAULT_FOLDS:
+            continue
+
+        training_records = slot_records
+        target_key = "relative_lift"
+        if slot == "secondary":
+            same_day_records = [
+                record for record in slot_records
+                if record.get("secondary_retention_lift") is not None
+            ]
+            same_day_accounts = {
+                str(record.get("account") or "").strip()
+                for record in same_day_records
+                if str(record.get("account") or "").strip()
+            }
+            if len(same_day_accounts) >= DEFAULT_FOLDS:
+                training_records = same_day_records
+                target_key = "secondary_retention_lift"
+
+        independent_model, independent_cv = _train_independent_slot(
+            training_records,
+            target_key=target_key,
+            embedding_by_article=embedding_by_article,
+            embedding_metadata=embedding_metadata,
+        )
+        per_slot_models[slot] = independent_model
+        per_slot_cv[slot] = independent_cv
+
+    secondary_records = slot_records_by_name["secondary"]
+    secondary_retention_records = [
+        record for record in secondary_records
+        if record.get("secondary_retention_lift") is not None
+    ]
+    retention_accounts = {
+        str(record.get("account") or "").strip()
+        for record in secondary_retention_records
+        if str(record.get("account") or "").strip()
+    }
+    if len(retention_accounts) >= DEFAULT_FOLDS:
+        secondary_cv_models = per_slot_cv.get("secondary", {}).get("models", {})
+        same_day_pairwise = secondary_cv_models.get("Pairwise", {})
+        secondary_retention_cv = {
+            "status": "completed",
+            "target": "secondary_retention_lift",
+            "same_day_samples": len(secondary_retention_records),
+            "same_day_accounts": len(retention_accounts),
+            "within_account_spearman_rho": same_day_pairwise.get(
+                "mean_within_account_spearman_rho"
+            ),
+            "same_day_pairwise_accuracy": same_day_pairwise.get(
+                "within_account_pairwise_accuracy"
+            ),
+            "same_day_pairwise_ci_95": same_day_pairwise.get(
+                "within_account_pairwise_accuracy_ci_95"
+            ),
+            "same_day_models": secondary_cv_models,
+            "cross_day": _secondary_cross_day_cv(
+                secondary_records,
+                secondary_retention_records,
+                embedding_by_article=embedding_by_article,
+            ),
+        }
+    else:
+        secondary_retention_cv = {
+            "status": "insufficient_same_day_accounts",
+            "target": "secondary_retention_lift",
+            "same_day_samples": len(secondary_retention_records),
+            "same_day_accounts": len(retention_accounts),
+            "required_accounts": DEFAULT_FOLDS,
+            "within_account_spearman_rho": None,
+            "same_day_pairwise_accuracy": None,
+            "same_day_pairwise_ci_95": _bootstrap_pairwise_ci(
+                {}, iterations=BOOTSTRAP_ITERATIONS,
+            ),
+            "same_day_models": {},
+            "cross_day": {"status": "not_run"},
+        }
+
     final_vectorizer = _fit_vectorizer(
         titles,
         embedding_dimensions=(len(embeddings[0]) if embeddings else 0),
@@ -1471,6 +1579,7 @@ def train_title_model(
         "training_samples": len(records),
         "training_accounts": len(accounts),
         "slot_aware": bool(slot_aware),
+        "per_slot_models": per_slot_models,
         "feature_source": (
             "standardized_14_structural_plus_normalized_sentence_embedding"
             if embeddings is not None
@@ -1533,6 +1642,8 @@ def train_title_model(
             "models": model_metrics,
             "evaluated_models": ["Ridge", "Pairwise"],
             "pairwise_training": "within_account_same_slot_1.5x_views_logistic_ranker",
+            "pairwise_max_pairs_per_account_slot": PAIRWISE_MAX_PAIRS_PER_GROUP,
+            "pairwise_sampling_seed": PAIRWISE_SAMPLE_SEED,
             "pairwise_slot_types": ["headline", "secondary", "single"],
             "bootstrap": {
                 "unit": "account",
@@ -1541,6 +1652,8 @@ def train_title_model(
             },
         },
         "dataset": dataset["stats"],
+        "per_slot_cv": per_slot_cv,
+        "secondary_retention_cv": _metrics_round(secondary_retention_cv),
         "features": {
             "structural_dimensions": len(STRUCTURAL_LABELS),
             "structural_standardization": "fold_train_mean_and_population_std",
@@ -1585,7 +1698,7 @@ def train_title_model(
 def load_title_model(model_dir: str | Path) -> dict[str, Any]:
     path = Path(model_dir) / "title_model.json"
     payload = json.loads(path.read_text(encoding="utf-8"))
-    if payload.get("model_version") not in (1, MODEL_VERSION):
+    if payload.get("model_version") not in (1, 2, MODEL_VERSION):
         raise ValueError(f"unsupported title model version: {payload.get('model_version')}")
     required = ("feature_names", "ngram_idf", "coefficients", "intercept")
     if any(key not in payload for key in required):
@@ -1614,7 +1727,24 @@ def score_titles(
     slot: str = "",
     category: str = "",
 ) -> dict[str, Any]:
-    model = load_title_model(model_dir)
+    global_model = load_title_model(model_dir)
+    requested_slot = str(slot or "").strip().casefold()
+    slot_aliases = {
+        "slot1": "headline",
+        "headline": "headline",
+        "slot2": "secondary",
+        "slot3": "secondary",
+        "secondary": "secondary",
+        "single": "single",
+    }
+    normalized_slot = slot_aliases.get(requested_slot)
+    per_slot_models = global_model.get("per_slot_models") or {}
+    selected_model = (
+        per_slot_models.get(normalized_slot)
+        if normalized_slot and isinstance(per_slot_models, dict) else None
+    )
+    scoring_scope = f"per_slot:{normalized_slot}" if selected_model else "global_fallback"
+    model = selected_model or global_model
     vectorizer = {
         "feature_names": model["feature_names"],
         "ngram_idf": model["ngram_idf"],
@@ -1622,7 +1752,7 @@ def score_titles(
         "structural_scale": model.get("structural_scale", {}),
     }
     titles = [str(title) for title in candidates]
-    embedding_meta = model.get("embedding") or {}
+    embedding_meta = model.get("embedding") or global_model.get("embedding") or {}
     embeddings = None
     embedding_status = "disabled"
     if embedding_meta.get("enabled") and embedding_meta.get("model"):
@@ -1684,6 +1814,7 @@ def score_titles(
         "model": model["model_name"],
         "slot_scoring_policy": policy,
         "embedding_status": embedding_status,
+        "scoring_scope": scoring_scope,
         "candidates": ranked,
     }
 
