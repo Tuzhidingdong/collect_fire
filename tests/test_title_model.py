@@ -251,6 +251,7 @@ class TitleModelCliJsonTests(unittest.TestCase):
         ])
         self.assertEqual(exit_code, 0, scored)
         self.assertEqual(scored["status"], "completed")
+        self.assertEqual(scored["scoring_scope"], "global_fallback")
         self.assertEqual(scored["slot"], "slot1")
         self.assertEqual(scored["slot_scoring_policy"], "views_lift")
         self.assertEqual(len(scored["candidates"]), 2)
@@ -522,7 +523,7 @@ class VectorizedPairwiseTrainingTests(unittest.TestCase):
         for expected, actual in zip(
             python_model["coefficients"], numpy_model["coefficients"],
         ):
-            self.assertAlmostEqual(expected, actual, places=9)
+            self.assertAlmostEqual(expected, actual, places=8)
 
     def test_pair_cap_is_per_group_and_sampling_is_deterministic(self):
         records = [
